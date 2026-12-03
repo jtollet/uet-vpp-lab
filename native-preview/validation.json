@@ -1,0 +1,45 @@
+{
+  "platform": "Ubuntu 26.04.1 LTS x86-64",
+  "vpp": "26.10",
+  "libfabric": "1.20.1",
+  "validation": "Build from the three pinned public checkouts in a new directory, plus separate runs using the pinned SDKs. The host was an existing Ubuntu installation with build dependencies.",
+  "cases": [
+    {
+      "passed": true,
+      "vpp_instances": 2,
+      "workers_per_vpp": 2,
+      "verified_tagged_messages_per_direction": 192,
+      "bytes_per_message": 4096,
+      "application_tx_loans": false,
+      "link": "isolated Linux veth via VPP AF_PACKET"
+    },
+    {
+      "passed": true,
+      "vpp_instances": 2,
+      "workers_per_vpp": 1,
+      "verified_tagged_messages_per_direction": 96,
+      "bytes_per_message": 4096,
+      "application_tx_loans": false,
+      "link": "isolated Linux veth via VPP AF_PACKET"
+    },
+    {
+      "passed": true,
+      "vpp_instances": 2,
+      "workers_per_vpp": 2,
+      "verified_tagged_messages_per_direction": 192,
+      "bytes_per_message": 4096,
+      "application_tx_loans": true,
+      "link": "isolated Linux veth via VPP AF_PACKET"
+    },
+    {
+      "passed": true,
+      "vpp_instances": 2,
+      "workers_per_vpp": 2,
+      "verified_tagged_messages_per_direction": 192,
+      "bytes_per_message": 4096,
+      "application_tx_loans": false,
+      "link": "isolated Linux veth via VPP AF_PACKET",
+      "build": "Built from public source in a new directory with no preinstalled SDK override"
+    }
+  ]
+}

@@ -12,6 +12,8 @@ Two UET application processes exchange packets with two VPP instances over
 shared memory. A virtual memif link joins the VPPs. UET terminates in the
 applications; VPP provides forwarding, observation and controlled impairments.
 
+The [native termination preview](native-preview/README.md) lets libfabric applications use UET running inside VPP.
+
 The five experiments cover:
 
 - Packet loss and retransmission, correlated by packet sequence number.

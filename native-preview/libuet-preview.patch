@@ -1,0 +1,2050 @@
+diff --git a/nic_shim/uet_nic.h b/nic_shim/uet_nic.h
+index 26d0f04..7f0c64b 100644
+--- a/nic_shim/uet_nic.h
++++ b/nic_shim/uet_nic.h
+@@ -9,6 +9,7 @@
+ #define _UET_NIC_H_
+ 
+ #include <stdint.h>
++#include <stdlib.h>
+ #include <stdbool.h>
+ #include <assert.h>
+ #include <errno.h>
+@@ -36,6 +37,7 @@
+ 
+ struct uet_mr_buf_desc;
+ struct uet_instance;
++struct uet_nic;
+ struct uet_ep;
+ struct fi_info;
+ 
+@@ -60,6 +62,63 @@ struct uet_nic_lo_pkt {
+ 	uint8_t                data[];
+ };
+ 
++/*
++ * Receive buffer from a NIC that lends frame storage. The Ethernet frame
++ * is contiguous and writable while held by the PDS. release is called
++ * once on the progress owner after the last use, which may be after
++ * several progress calls. The callback must not reenter libuet.
++ */
++struct uet_nic_rx_release {
++	void (*fn)(void *context, uint64_t id, uint32_t token);
++	void *context;
++	uint64_t id;
++	uint32_t token;
++};
++
++struct uet_nic_rx_buffer {
++	uint8_t *data;
++	size_t length;
++	struct uet_nic_rx_release release;
++};
++
++/* Private ABI shared with the VPP context adapter. */
++#define UET_NIC_TX_BUFFER_API_VERSION 2
++unsigned int uet_nic_tx_buffer_api_version(void);
++
++struct uet_nic_tx_buffer {
++	uint8_t *data;
++	size_t capacity;
++	uint32_t token;
++};
++
++#define UET_NIC_TX_BATCH_MAX 256
++struct uet_nic_tx_batch_ops {
++	int (*prepare)(struct uet_nic *, struct uet_nic_tx_buffer *,
++		       size_t ip_offset, size_t frame_len);
++	void (*submit)(struct uet_nic *, const uint32_t *tokens, size_t count);
++};
++
++/*
++ * Register before creating endpoints. prepare validates and finalizes
++ * one acquired buffer. On failure the caller must cancel the buffer.
++ * On success submit consumes the prepared token. submit accepts all
++ * tokens in order, with 1 <= count <= UET_NIC_TX_BATCH_MAX. The tokens
++ * array is valid only for the duration of the call.
++ */
++int uet_pds_set_tx_batch_ops(struct uet_instance *uet,
++			     const struct uet_nic_tx_batch_ops *ops);
++
++static inline void uet_nic_release_rx_buffer(
++	const struct uet_nic_rx_release *release, uint8_t *data)
++{
++	if (!data)
++		return;
++	if (release->fn)
++		release->fn(release->context, release->id, release->token);
++	else
++		free(data);
++}
++
+ /* nic control block structure - field of struct uet_instance */
+ struct uet_nic {
+ 	char ifname[IFNAMSIZ];
+@@ -123,6 +182,31 @@ struct uet_nic {
+ 	int (*nic_rx_poll)(struct uet_nic *nic);
+ 	void (*nic_finalize)(struct uet_nic *nic);
+ 	int (*nic_initialize)(struct uet_nic *nic);
++	/* Optional. Return 1 with an owned buffer, 0 when empty, or
++	 * -EOPNOTSUPP to leave the next frame for nic_rx_pkt(). Other
++	 * errors acquire no buffer. The legacy receive callbacks remain
++	 * available for loopback and frames the driver cannot lend.
++	 */
++	int (*nic_rx_acquire)(struct uet_nic *nic,
++			      struct uet_nic_rx_buffer *buffer);
++	unsigned int rx_progress_budget; /* 0/1: one frame per progress */
++	/* Optional set of three callbacks, called on the progress owner.
++	 * A successful submit consumes the buffer. After a failed submit,
++	 * cancel returns the reservation to the NIC. The caller retains no
++	 * reference to submitted storage for transport retransmissions.
++	 */
++	int (*nic_tx_acquire)(struct uet_nic *, size_t,
++			      struct uet_nic_tx_buffer *);
++	int (*nic_tx_submit)(struct uet_nic *, struct uet_nic_tx_buffer *,
++			     size_t ip_offset, size_t frame_len);
++	void (*nic_tx_cancel)(struct uet_nic *, struct uet_nic_tx_buffer *);
++	/* Optional. Reserve a frame whose payload already resides at
++	 * buffer->data + header. Return -ENOTSUP to use ordinary TX storage.
++	 * The application payload must stay valid until transport completion.
++	 */
++	int (*nic_tx_acquire_payload)(struct uet_nic *, const void *payload,
++				      size_t header, size_t length, size_t capacity,
++				      struct uet_nic_tx_buffer *);
+ };
+ 
+ /*********************************************************************
+diff --git a/uet_api.c b/uet_api.c
+index e14874d..34df6ba 100644
+--- a/uet_api.c
++++ b/uet_api.c
+@@ -32,8 +32,8 @@
+ 
+ #include <stdint.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <stdbool.h>
+-#include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+ 
+@@ -1130,6 +1130,35 @@ static struct uet_rx_desc *uet_rx_msg_hash_lookup(struct uet_ep *uet_ep,
+ 	return rx_desc;
+ }
+ 
++/* The owner holds the context across CRC, PDS acceptance and SES delivery. */
++struct uet_rx_desc *uet_rx_crc_destination(struct uet_parsed_pkt *pp,
++                                          uint8_t **destination)
++{
++    struct uet_ses_req_std *ses = pp->ses;
++    struct uet_rx_msg_key key;
++    struct uet_rx_desc *rx;
++    size_t offset = ntohll(ses->payload_len_msg_off) & UET_SES_REQ_STD_MSG_OFF_MASK;
++    size_t len = pp->ses_payload_len;
++
++    if ((ses->cmn.ver_flags & (UET_SES_REQ_FLAG_SOM | UET_SES_REQ_FLAG_IE)) ||
++        len != pp->pkt_payload_len)
++        return NULL;
++
++    uet_rx_msg_key_init(&key, pp);
++    rx = uet_rx_msg_hash_lookup(pp->rx_context, &key);
++    if (!rx || rx->ses_rc != UET_RC_OK || !(rx->cq_flags & FI_TAGGED) ||
++        !(rx->desc_flags & UET_RX_DESC_FLAG_LINEAR) ||
++        (rx->desc_flags & (UET_RX_DESC_FLAG_WRITE | UET_RX_DESC_FLAG_CANCELLED)) ||
++        rx->buf_desc.type != UET_MSG_BUF_TYPE_CONTIG ||
++        rx->remaining_bytes > rx->msg_len || rx->msg_len > rx->buf_desc.len ||
++        offset != rx->msg_len - rx->remaining_bytes ||
++        len != uet_min(rx->remaining_bytes, pp->rx_context->max_payload_len))
++        return NULL;
++
++    *destination = (uint8_t *)rx->buf_desc.buf + offset;
++    return rx;
++}
++
+ /* init key for hash lookup with {tag, initiator} key from packet contents */
+ static void uet_tag_initiator_key_init(struct uet_tag_initiator_key *key,
+ 				       struct uet_parsed_pkt *pp)
+@@ -1724,10 +1753,20 @@ static void uet_tx_cq_post_entry(struct uet_tx_desc *tx_desc)
+ 	uet_ring_head_advance(ring);
+ }
+ 
++unsigned int uet_nic_tx_buffer_api_version(void)
++{
++	return UET_NIC_TX_BUFFER_API_VERSION;
++}
++
+ /* set error for tx descriptor */
+ static void uet_tx_desc_set_err(struct uet_tx_desc *tx_desc, int err_code,
+ 				uet_tx_desc_state_t desc_state)
+ {
++	/* A partially transmitted message can still receive PDS upcalls.
++	 * Complete it only after PDS has retired its outstanding packets. */
++	if (desc_state == UET_TX_DESC_STATE_ERR_COMPLETE && tx_desc->unack_pkts)
++		desc_state = UET_TX_DESC_STATE_ERR;
++
+ 	tx_desc->err_code = err_code;
+ 	tx_desc->state = desc_state;
+ }
+@@ -1735,14 +1774,13 @@ static void uet_tx_desc_set_err(struct uet_tx_desc *tx_desc, int err_code,
+ /* initiate message retransmission */
+ static int uet_retx_msg(struct uet_tx_desc *tx_desc, bool delay_retx)
+ {
+-	struct uet_ep *ep = tx_desc->uet_ep;
+ 	uint32_t max_retx;
+ 	time_t backoff_range, backoff_delta;
+ 	struct uet_av_entry *av_entry;
+ 
+ 	/* check for max retransmits */
+ 	tx_desc->retransmit_cnt++;
+-	max_retx = ep->uet_domain->uet->max_msg_retransmits;
++	max_retx = tx_desc->uet_ep->uet_domain->uet->max_msg_retransmits;
+ 	if ((max_retx != UET_MSG_RETRANSMIT_MAX_INFINITY) &&
+ 	    (tx_desc->retransmit_cnt > max_retx)) {
+ 		uet_tx_desc_set_err(tx_desc, FI_EIO,
+@@ -1761,11 +1799,9 @@ static int uet_retx_msg(struct uet_tx_desc *tx_desc, bool delay_retx)
+ 	if (delay_retx) {
+ 		if ((max_retx == UET_MSG_RETRANSMIT_MAX_INFINITY) ||
+ 		    (tx_desc->retransmit_cnt == 1)) {
+-			long jitter = ep->parent ? rand_r(&ep->retx_seed) : lrand48();
+-
+ 			backoff_range = (tx_desc->backoff_max -
+ 					 tx_desc->backoff_min) + 1;
+-			backoff_delta = (time_t)jitter % backoff_range;
++			backoff_delta = ((time_t) lrand48()) % backoff_range;
+ 			tx_desc->backoff = tx_desc->backoff_min + backoff_delta;
+ 		} else
+ 			/* exponential backoff */
+@@ -2191,10 +2227,12 @@ static void uet_ep_free(struct uet_ep *uet_ep)
+ 		uet_rw_lock(&uet_ep->uet_domain->ep_lock, UET_RW_LOCK_WR_ACCESS);
+ 		dlist_remove(item);
+ 		uet_rw_unlock(&uet_ep->uet_domain->ep_lock, UET_RW_LOCK_WR_ACCESS);
+-		pthread_mutex_destroy(&uet_ep->data_lock);
+ 	}
+ 
++	pthread_mutex_destroy(&uet_ep->data_lock);
++
+ 	free(uet_ep);
++	uet_ep = NULL; /* To prevent use after free */
+ }
+ 
+ /* free resources associated with all endpoints of a domain */
+@@ -2207,14 +2245,9 @@ static void uet_ep_free_all(struct uet_domain *uet_dom)
+ 	dlist_foreach(head, item) {
+ 		uet_ep = container_of(item, struct uet_ep,
+ 				      ep_list_entry);
+-		for (unsigned int i = 0; i < uet_ep->context_slots; i++) {
+-			struct uet_ep *context = uet_ep->peer_contexts[i].ep;
+-
+-			if (context)
+-				uet_ep_free(context);
+-		}
+-		uet_ep_free(uet_ep);
++		dlist_remove(item);
+ 		item = head;
++		uet_ep_free(uet_ep);
+ 	}
+ }
+ 
+@@ -2321,8 +2354,9 @@ static void uet_finalize_core(struct uet_instance *uet)
+ 	uet_ep_hash_finalize(uet);
+ 	imp_shim_finalize();
+ 	uet_domain_free_all(uet);
+-	uet_nic_finalize(UET_NIC(uet));
++	/* Return PDS-held RX buffers before closing the NIC. */
+ 	uet->pds.downcall.finalize(uet);
++	uet_nic_finalize(UET_NIC(uet));
+ }
+ 
+ /* init rx descriptor used to track errored msg */
+@@ -2514,8 +2548,11 @@ static uet_ses_rc_t uet_get_rx_desc(
+ 	struct uet_mr_desc *mr_desc;
+ 
+ 	/* lookup rx descriptor for msg */
+-	uet_rx_msg_key_init(msg_key, pp);
+-	*rx_desc = uet_rx_msg_hash_lookup(uet_ep, msg_key);
++	*rx_desc = pp->rx_preplaced;
++	if (!*rx_desc) {
++		uet_rx_msg_key_init(msg_key, pp);
++		*rx_desc = uet_rx_msg_hash_lookup(uet_ep, msg_key);
++	}
+ 	if (*rx_desc != NULL) {
+ 		if (sync)
+ 			uet_get_sync_grp_src_fep(*rx_desc, pp, false);
+@@ -4213,6 +4250,8 @@ static uet_ses_rc_t uet_rx_req_pkt(
+ 		/* insert rx desc into active list and rx msg lookup tbl */
+ 		rx_desc->msg_len = req_len;
+ 		rx_desc->remaining_bytes = req_len;
++		if (pp->rx_context && tagged && !write)
++			rx_desc->desc_flags |= UET_RX_DESC_FLAG_LINEAR;
+ 		uet_rx_desc_active_list_insert(rx_desc);
+ 		uet_rx_msg_key_init(&rx_desc->msg_key, pp);
+ 		uet_rx_msg_hash_insert(uet_ep, rx_desc);
+@@ -4263,6 +4302,19 @@ static uet_ses_rc_t uet_rx_req_pkt(
+ 				       UET_RC_INITIATOR_ERR));
+ 	}
+ 
++
++	if (pp->rx_context && (rx_desc->desc_flags & UET_RX_DESC_FLAG_LINEAR)) {
++	    bool next = buf_off == rx_desc->msg_len - rx_desc->remaining_bytes &&
++	        pp->ses_payload_len == uet_min(rx_desc->remaining_bytes, max_payload_len);
++
++	    /* An unsuccessful speculative placement must be fully overwritten
++	     * before any successful receive can expose this part of the buffer. */
++	    if (!next && (rx_desc->desc_flags & UET_RX_DESC_FLAG_RX_TENTATIVE))
++	        return uet_rx_msg_err(uet_ep, pp, rx_desc, UET_RC_OP_VIOLATION);
++	    if (!next)
++	        rx_desc->desc_flags &= ~UET_RX_DESC_FLAG_LINEAR;
++	}
++
+ 	if (rx_desc->buf_desc.type == UET_MSG_BUF_TYPE_MR) {
+ 		if (uet_mr_scatter(rx_desc->mr_desc, buf_off, pp->payload,
+ 				   pp->pkt_payload_len) !=
+@@ -4292,7 +4344,9 @@ static uet_ses_rc_t uet_rx_req_pkt(
+ 	} else {
+ 		buf_ptr =  (void *) (((size_t) rx_desc->buf_desc.buf) +
+ 				     buf_off);
+-		memcpy(buf_ptr, pp->payload, pp->ses_payload_len);
++		if (pp->rx_preplaced != rx_desc)
++			memcpy(buf_ptr, pp->payload, pp->ses_payload_len);
++		rx_desc->desc_flags &= ~UET_RX_DESC_FLAG_RX_TENTATIVE;
+ 	}
+ 
+ 	/* capture the initiator (SourceID) to report on the completion */
+@@ -5635,6 +5689,19 @@ static void *gather_iov_to_buffer(
+ 	return pkt_buf;
+ }
+ 
++/* Return a direct view only if a whole fragment fits in one IOV entry. */
++static void *uet_iov_slice(const struct iovec *iov, size_t count,
++			   size_t offset, size_t length)
++{
++	for (size_t i = 0; i < count; i++) {
++		if (offset < iov[i].iov_len)
++			return length <= iov[i].iov_len - offset ?
++				(uint8_t *)iov[i].iov_base + offset : NULL;
++		offset -= iov[i].iov_len;
++	}
++	return NULL;
++}
++
+ /* uet message transmission */
+ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
+ {
+@@ -5658,6 +5725,13 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
+ 	} else
+ 		flags = UET_PDS_FLAG_NONE;
+ 
++	const struct uet_nic *nic = &uet_ep->uet_domain->uet->nic;
++	bool stable = nic->nic_tx_acquire &&
++		      !(tx_desc->desc_flags & UET_TX_DESC_FLAG_READ_RSP) &&
++		      !(tx_desc->op_flags & FI_INJECT);
++	if (stable && tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_CONTIG)
++		flags |= UET_PDS_FLAG_STABLE_PAYLOAD;
++
+ 	max_payload_len = uet_ep->max_payload_len;
+ 
+ 	while (tx_desc->remaining_bytes || !tx_desc->transmitted) {
+@@ -5705,7 +5779,10 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
+ 			flags |= UET_PDS_FLAG_MAINTAIN_PDC;
+ 		}
+ 
++		bool free_payload = false;
++
+ 		if (tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_SEG) {
++			free_payload = true;
+ 			/* The segment walk is positioned by absolute offset
+ 			 * rather than by a saved offset, so it needs how far
+ 			 * into the message this packet starts. buf_off is
+@@ -5731,11 +5808,18 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
+ 				goto exit;
+ 			}
+ 		} else if (tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_IOV) {
+-			pkt_buf = gather_iov_to_buffer(
+-					tx_desc->buf_desc.iov.iov,
+-					tx_desc->buf_desc.iov.iov_count,
+-					payload_len,
+-					tx_desc->buf_desc.buf_off);
++			const struct iovec *iov = tx_desc->buf_desc.iov.iov;
++			size_t count = tx_desc->buf_desc.iov.iov_count;
++			size_t offset = tx_desc->buf_desc.buf_off;
++			pkt_buf = stable && pkt_len && nic->nic_tx_acquire_payload ?
++				uet_iov_slice(iov, count, offset, payload_len) : NULL;
++			if (pkt_buf) {
++				flags |= UET_PDS_FLAG_STABLE_PAYLOAD;
++			} else {
++				flags &= ~UET_PDS_FLAG_STABLE_PAYLOAD;
++				free_payload = true;
++				pkt_buf = gather_iov_to_buffer(iov, count, payload_len, offset);
++			}
+ 
+ 			if (!pkt_buf) {
+ 				UET_API_ERR("TX: Msg Buffer is null");
+@@ -5760,12 +5844,7 @@ static int uet_tx_msg(struct uet_tx_desc *tx_desc)
+ 					  next_hdr, ses, ses_len,
+ 					  pkt_buf, pkt_len, false);
+ 
+-		/* The iov and segment paths each build the packet payload in
+-		 * a buffer of their own; the contiguous path points straight
+-		 * into the caller's buffer and must not be freed.
+-		 */
+-		if ((tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_IOV) ||
+-		    (tx_desc->buf_desc.type == UET_MSG_BUF_TYPE_SEG))
++		if (free_payload)
+ 			free(pkt_buf);
+ 
+ 		if (rc == FI_SUCCESS) {
+@@ -5793,25 +5872,29 @@ exit:
+ static void uet_tx_msg_try(struct uet_ep *uet_ep)
+ {
+ 	int rc;
+-	size_t i;
++	size_t i, budget;
+ 	time_t now;
+ 	uet_tx_desc_state_t prev_state;
+ 	struct uet_ring *ring;
+-	struct uet_tx_desc *tx_desc, *start_tx_desc;
++	struct uet_tx_desc *tx_desc;
+ 	struct uet_av_entry *av_entry;
++	struct uet_pds_tx_batch tx_batch;
++	bool batching;
+ 
+ 	ring = &uet_ep->tx_ring;
++	budget = uet_ring_entry_cnt(ring);
++	if (!budget)
++		return;
++
++	batching = uet_ep->parent && uet_pds_tx_batch_begin(uet_ep, &tx_batch);
+ 	uet_gettime(&now);
+ 
+-	for (i = 0; i < uet_ep->num_tx_desc; i++) {
++	/* Completions can retire the descriptor at the original tail. */
++	for (i = 0; i < budget; i++) {
+ 		if (uet_ring_empty(ring))
+-			return;
++			break;
+ 		tx_desc = ((struct uet_tx_desc_ring_entry *)
+ 			   ring->base)[ring->tail].tx_desc;
+-		if (i == 0)
+-			start_tx_desc = tx_desc;
+-		else if (tx_desc == start_tx_desc)
+-			return;
+ 
+ 		if (tx_desc->pds_mode == UET_PDS_MODE_ROD) {
+ 			av_entry = (struct uet_av_entry *)
+@@ -5865,6 +5948,9 @@ rotate_and_continue:
+ 			break;
+ 		}
+ 	}
++
++	if (batching)
++		uet_pds_tx_batch_end(uet_ep, &tx_batch);
+ }
+ 
+ /* age out partially received messages that have gone idle */
+@@ -5953,6 +6039,11 @@ static void uet_msg_age(struct uet_ep *uet_ep)
+ {
+ 	time_t now;
+ 
++	if (dlist_empty(&uet_ep->rx_desc_active_list_head) &&
++	    dlist_empty(&uet_ep->tx_desc_defer_list_head) &&
++	    dlist_empty(&uet_ep->tx_desc_buf_rtr_list_head) &&
++	    dlist_empty(&uet_ep->tx_desc_buf_tag_rtr_list_head))
++		return;
+ 	uet_gettime(&now);
+ 
+ 	uet_rx_msg_age(uet_ep, now);
+@@ -5966,6 +6057,8 @@ static void uet_rx_sync_grp_age(struct uet_ep *uet_ep)
+ 	struct uet_sync_grp_src_fep_entry *current, *tmp;
+ 	time_t now;
+ 
++	if (!uet_ep->sync_grp_src_fep_hash_table)
++		return;
+ 	uet_gettime(&now);
+ 
+ 	HASH_ITER(sync_grp_src_fep_hh, uet_ep->sync_grp_src_fep_hash_table,
+@@ -6068,7 +6161,7 @@ static ssize_t uet_recv_api_common(
+ 
+ 	if (uet_ep->context_slots)
+ 		return -FI_EBUSY;
+-	if (uet_ep->parent && (recv_api != UET_RECV_API ||
++	if (uet_ep->parent && ((recv_api != UET_RECV_API && recv_api != UET_TRECV_API) ||
+ 	    uet_ep->ep_state != UET_EP_ENABLED || mr_handle || seg))
+ 		return -FI_ENOSYS;
+ 
+@@ -6260,7 +6353,7 @@ static ssize_t uet_send_req_api_common(
+ 
+ 	if (uet_ep->context_slots)
+ 		return -FI_EBUSY;
+-	if (uet_ep->parent && (send_req_api != UET_SEND_API ||
++	if (uet_ep->parent && ((send_req_api != UET_SEND_API && send_req_api != UET_TSEND_API) ||
+ 	    uet_ep->ep_state != UET_EP_ENABLED || mr_handle || seg ||
+ 	    !av_entry || uet_addr_is_ipv6(av_entry->addr) ||
+ 	    av_entry->addr->fa.v4 != uet_ep->peer_ipv4))
+@@ -6328,7 +6421,7 @@ static ssize_t uet_send_req_api_common(
+ 		}
+ 	}
+ 
+-	if (uet_ep->parent && msg_len >= uet->msg_rndz_size) {
++	if (uet_ep->parent && msg_len > 65536) {
+ 		free(iov_handle);
+ 		return -FI_EMSGSIZE;
+ 	}
+@@ -6570,9 +6663,16 @@ static ssize_t uet_send_req_api_common(
+ 	/* insert descriptor for msg in tx ring of endpoint */
+ 	uet_tx_desc_ring_insert(tx_desc);
+ 
+-	/* do the send */
+-	if (uet_ring_entry_cnt(&uet_ep->tx_ring) == 1)
++	/* Emit immediately when the queue was empty. */
++	if (uet_ring_entry_cnt(&uet_ep->tx_ring) == 1) {
++		struct uet_pds_tx_batch tx_batch;
++		bool batching = uet_ep->parent &&
++				uet_pds_tx_batch_begin(uet_ep, &tx_batch);
++
+ 		uet_tx_msg(tx_desc);
++		if (batching)
++			uet_pds_tx_batch_end(uet_ep, &tx_batch);
++	}
+ 
+ 	uet_ep->num_active_sends++;
+ 	av_entry->num_active_ops++;
+@@ -7286,6 +7386,13 @@ static int uet_endpoint_create(struct uet_ep *parent,
+ 		goto err_exit;
+ 	}
+ 
++	rc = pthread_mutex_init(&uet_ep->data_lock, NULL);
++	if (rc != 0) {
++		rc = -FI_EOTHER;
++		goto err_exit;
++	}
++	data_lock_initialized = true;
++
+ 	uet_ep->parent = parent;
+ 	if (parent) {
+ 		uet_ep->context_slot = parent->context_slots;
+@@ -7296,13 +7403,6 @@ static int uet_endpoint_create(struct uet_ep *parent,
+ 		goto init_queues;
+ 	}
+ 
+-	rc = pthread_mutex_init(&uet_ep->data_lock, NULL);
+-	if (rc != 0) {
+-		rc = -FI_EOTHER;
+-		goto err_exit;
+-	}
+-	data_lock_initialized = true;
+-
+ 	/* init ep object */
+ 	memcpy(&uet_ep->uet_addr, info->src_addr, info->src_addrlen);
+ 
+@@ -7515,7 +7615,6 @@ int uet_ep_context_open(uet_ep_handle_t ep_handle, uint32_t peer_ipv4,
+ 	struct uet_ep *parent = ep_handle, *ep;
+ 	struct uet_instance *uet;
+ 	unsigned int slot;
+-	time_t seed;
+ 	int rc;
+ 
+ 	if (!parent || parent->parent || !context || !peer_ipv4)
+@@ -7552,9 +7651,6 @@ int uet_ep_context_open(uet_ep_handle_t ep_handle, uint32_t peer_ipv4,
+ 	ep = *context;
+ 	ep->peer_ipv4 = peer_ipv4;
+ 	ep->next_context_msg_id = slot * UET_CONTEXT_MSG_IDS;
+-	uet_gettime(&seed);
+-	ep->retx_seed = ((unsigned int)seed * UET_MAX_PEER_CONTEXTS + slot) ^
+-		       parent->ip_addr.v4;
+ 	parent->peer_contexts[slot] = (struct uet_context_slot){ ep, peer_ipv4 };
+ 	parent->context_slots++;
+ 	parent->live_contexts++;
+@@ -7699,10 +7795,9 @@ int uet_ep_enable(uet_ep_handle_t ep_handle)
+ 	if (uet_ep->context_slots)
+ 		return -FI_EBUSY;
+ 	uet_ep->ep_state = UET_EP_ENABLED;
++	uet_ep->ever_enabled = true;
+ 	if (uet_ep->parent)
+ 		uet_ep->parent->ever_enabled = true;
+-	else
+-		uet_ep->ever_enabled = true;
+ 
+ 	return FI_SUCCESS;
+ }
+@@ -7853,7 +7948,7 @@ uint32_t uet_cq_read_src_id(uet_cq_handle_t cq_handle)
+  * packet through the PDS, drives pending transmits, and retries deferred
+  * transmit messages.
+  *
+- * The caller must own the context or hold the ordinary endpoint's data lock.
++ * NOTE: the caller MUST hold uet_ep->data_lock
+  */
+ static void uet_ep_progress_locked(struct uet_ep *uet_ep)
+ {
+@@ -7924,28 +8019,13 @@ int uet_progress(uet_domain_handle_t domain_handle)
+ 	return FI_SUCCESS;
+ }
+ 
+-ssize_t uet_cq_read(uet_cq_handle_t cq_handle, void *buf, size_t count)
++static ssize_t uet_cq_read_locked(struct uet_cq *cq, void *buf, size_t count)
+ {
+-	struct uet_cq *cq;
+-	struct uet_ep *uet_ep;
+-	struct uet_ring *ring;
+-	ssize_t cq_count, rd_count, max_rd_count;
++	struct uet_ep *uet_ep = cq->uet_ep;
++	struct uet_ring *ring = &cq->ring;
++	ssize_t cq_count = uet_ring_entry_cnt(ring), rd_count, max_rd_count;
+ 	char *buffer = buf;
+ 
+-	cq = (struct uet_cq *) cq_handle;
+-	uet_ep = cq->uet_ep;
+-
+-	uet_ep_data_lock(uet_ep);
+-
+-	uet_ep_progress_locked(uet_ep);
+-
+-	ring = &cq->ring;
+-	cq_count = uet_ring_entry_cnt(ring);
+-	if (cq_count == 0) {
+-		uet_ep_data_unlock(uet_ep);
+-		return 0;
+-	}
+-
+ 	max_rd_count = uet_min(cq_count, count);
+ 	for (rd_count = 0; rd_count < max_rd_count; rd_count++) {
+ 		if (uet_cq_is_err_state(ring)) {
+@@ -7960,9 +8040,42 @@ ssize_t uet_cq_read(uet_cq_handle_t cq_handle, void *buf, size_t count)
+ 			uet_rx_cq_read_entry(&buffer[rd_count*cq->format_size],
+ 					     ring);
+ 	}
++	return rd_count;
++}
++
++ssize_t uet_cq_read(uet_cq_handle_t cq_handle, void *buf, size_t count)
++{
++	struct uet_cq *cq = cq_handle;
++	struct uet_ep *uet_ep = cq->uet_ep;
++	ssize_t rc;
+ 
++	uet_ep_data_lock(uet_ep);
++	uet_ep_progress_locked(uet_ep);
++	rc = uet_cq_read_locked(cq, buf, count);
+ 	uet_ep_data_unlock(uet_ep);
+-	return rd_count;
++	return rc;
++}
++
++int uet_ep_progress_cqs(uet_ep_handle_t ep_handle, struct uet_cq_batch *tx,
++			struct uet_cq_batch *rx)
++{
++	struct uet_ep *uet_ep = ep_handle;
++
++	if (!uet_ep || (tx && tx == rx) ||
++	    (tx && tx->capacity && !tx->entries) ||
++	    (rx && rx->capacity && !rx->entries))
++		return -FI_EINVAL;
++
++	uet_ep_data_lock(uet_ep);
++	uet_ep_progress_locked(uet_ep);
++	if (tx)
++		tx->count = uet_cq_read_locked(&uet_ep->send_cq,
++					      tx->entries, tx->capacity);
++	if (rx)
++		rx->count = uet_cq_read_locked(&uet_ep->recv_cq,
++					      rx->entries, rx->capacity);
++	uet_ep_data_unlock(uet_ep);
++	return FI_SUCCESS;
+ }
+ 
+ ssize_t uet_cq_readerr(uet_cq_handle_t cq_handle,
+diff --git a/uet_api.h b/uet_api.h
+index ec793ea..896af69 100644
+--- a/uet_api.h
++++ b/uet_api.h
+@@ -751,6 +751,17 @@ int uet_ep_context_route(uet_ep_handle_t parent, void *frame, size_t len,
+ 			 uet_ep_handle_t *context);
+ int uet_ep_context_rx(uet_ep_handle_t context, const void *frame, size_t len);
+ 
++struct uet_nic_rx_buffer;
++/*
++ * Submit a writable RX buffer on the context owner. A descriptor with data
++ * and a release callback transfers the buffer on every return, including
++ * errors. Keep the storage valid until the callback. The descriptor itself
++ * is only read during this call. Close the context on its owner to return
++ * any buffers still held by PDS.
++ */
++int uet_ep_context_rx_borrow(uet_ep_handle_t context,
++			     const struct uet_nic_rx_buffer *buffer);
++
+ /*
+  * called when a scalable endpoint is created
+  *
+@@ -1127,6 +1138,26 @@ int uet_progress(uet_domain_handle_t domain_handle);
+  */
+ int uet_ep_progress(uet_ep_handle_t ep_handle);
+ 
++/* Storage for one completion queue, using that queue's configured format. */
++struct uet_cq_batch {
++	void *entries;
++	size_t capacity;
++	ssize_t count;
++};
++
++/*
++ * Progress one endpoint once and drain up to capacity entries from each
++ * requested completion queue. NULL omits a queue. Use non-overlapping
++ * storage for requested queues.
++ *
++ * Each count has uet_cq_read() semantics. If an error is at the head,
++ * count is -FI_EAVAIL and uet_cq_readerr() consumes the error on that CQ.
++ * Returns 0 on success or -FI_EINVAL for invalid arguments.
++ */
++int uet_ep_progress_cqs(uet_ep_handle_t ep_handle, struct uet_cq_batch *tx,
++			struct uet_cq_batch *rx);
++
++
+ /*******************************************************************
+  * uet_cq API family
+  *******************************************************************/
+diff --git a/uet_api_private.h b/uet_api_private.h
+index 40ffeac..b505ca7 100644
+--- a/uet_api_private.h
++++ b/uet_api_private.h
+@@ -310,6 +310,8 @@ struct uet_rx_desc {
+ 	   /* buf_desc.seg.seg was allocated for this descriptor and must be  */
+ 	   /* freed with it                                                   */
+ #define UET_RX_DESC_FLAG_OWNS_SEG	(1 << 10)
++#define UET_RX_DESC_FLAG_LINEAR		(1 << 11)
++#define UET_RX_DESC_FLAG_RX_TENTATIVE	(1 << 12)
+ 	int desc_flags;                          /* flags for this descriptor */
+ 	uet_ses_rc_t ses_rc;    /* ses return code, for marking errored msg's */
+ 	struct uet_msg_buf_desc buf_desc;                /* buffer descriptor */
+@@ -686,7 +688,6 @@ struct uet_ep {
+ 	unsigned int context_slot;
+ 	uint32_t peer_ipv4;              /* host order, immutable after open */
+ 	uint32_t next_context_msg_id;
+-	unsigned int retx_seed;          /* retry jitter on the owning worker */
+ 	bool ever_enabled;
+ 	unsigned int context_slots;
+ 	unsigned int live_contexts;
+diff --git a/uet_pds.c b/uet_pds.c
+index e827c27..8220e7b 100644
+--- a/uet_pds.c
++++ b/uet_pds.c
+@@ -26,6 +26,7 @@
+ #include "imp_shim.h"
+ #include "bitmap.h"
+ #include "crc32c.h"
++#include "crc32c_copy_x86.h"
+ 
+ #define UET_DEFAULT_TC          0
+ #define UET_PDS_MPR_GRANULARITY 128U
+@@ -150,6 +151,10 @@ struct uet_pdc_pkt {
+ 	bool                  pkt_parsed;
+ 	struct uet_parsed_pkt ack_pp;
+ 	bool                  ack_parsed;
++	struct uet_nic_rx_release rx_release;
++	const uint8_t        *replay_payload;
++	uint16_t              replay_header_len;
++	uint8_t               replay_header[];
+ };
+ 
+ /* The PDC key used for hash table lookups. */
+@@ -239,6 +244,8 @@ struct uet_pds_pool {
+ };
+ 
+ struct uet_pds_state {
++	struct uet_nic_tx_batch_ops tx_batch_ops; /* registered on the instance */
++	struct uet_pds_tx_batch *tx_batch;        /* active on the context owner */
+ 	struct uet_pds_pool   *pool;
+ 	struct uet_ep         *context; /* NULL for the ordinary instance path */
+ 	struct dlist_entry    pdc_alloc_head;
+@@ -246,6 +253,7 @@ struct uet_pds_state {
+ 	struct uet_pdc       *pdc_tgt_ht; /* key=[srcip|dstip|spdcid] */
+ 	struct uet_msgid_map *pdc_msgid_ht; /* key=[msg_id] */
+ 
++	uint64_t fused_placements, fused_bad_crc, injected_faults;
+ 	/* PDS statistics */
+ 	uint32_t              new_pdc_timeout_cnt; /* PENDING PDCs reaped */
+ 	uint32_t              psn_range_close_cnt; /* PDCs closed PSN range */
+@@ -260,6 +268,8 @@ uet_pds_rx_state(struct uet_instance *uet, const struct uet_parsed_pkt *pp)
+ 
+ static int pds_pdc_close_thresh = UET_PDC_CLOSE_THRESH;
+ static int pds_pkt_drop_thresh = UET_PKT_DROP_THRESH;
++static bool rx_crc_copy;
++static int rx_crc_fault;
+ 
+ /* New_PDC_Time DoS timer, how long a half-open (PENDING) PDC is held */
+ static int pds_new_pdc_time_ms = UET_DEFAULT_NEW_PDC_TIME_MS;
+@@ -433,12 +443,74 @@ static void uet_pds_close_pdc_in_error(struct uet_instance *uet,
+ /*                       Security and NIC Shim APIs                         */
+ /****************************************************************************/
+ 
+-static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
+-			      struct uet_pdc *pdc,
+-			      struct uet_pdc_pkt *pdc_pkt,
+-			      bool tx_pkt, /* false = tx_ack */
+-			      bool is_rtx)
++static int uet_pds_acquire_tx(struct uet_nic *nic, const void *payload,
++			      size_t header, size_t length,
++			      struct uet_nic_tx_buffer *buffer)
++{
++	size_t capacity = header + length + CRC_LEN;
++
++	if (nic->nic_tx_acquire_payload) {
++		int rc = nic->nic_tx_acquire_payload(nic, payload, header,
++					     length, capacity, buffer);
++		if (rc != -ENOTSUP)
++			return rc;
++	}
++	return nic->nic_tx_acquire(nic, capacity, buffer);
++}
++
++int uet_pds_set_tx_batch_ops(struct uet_instance *uet,
++			     const struct uet_nic_tx_batch_ops *ops)
++{
++	if (!uet || !uet->pds.state || !ops || !ops->prepare || !ops->submit ||
++	    !uet->nic.nic_tx_acquire || !uet->nic.nic_tx_cancel)
++		return -EINVAL;
++	if (uet->ep_hash_table || uet->context_parent)
++		return -EBUSY;
++
++	uet->pds.state->tx_batch_ops = *ops;
++	return 0;
++}
++
++static inline void uet_pds_flush_tx_batch(struct uet_instance *uet,
++					  struct uet_pds_tx_batch *batch)
++{
++	if (batch && batch->count) {
++		uet->pds.state->tx_batch_ops.submit(UET_NIC(uet), batch->tokens,
++						  batch->count);
++		batch->count = 0;
++	}
++}
++
++bool uet_pds_tx_batch_begin(struct uet_ep *ep, struct uet_pds_tx_batch *batch)
++{
++	struct uet_instance *uet = ep->uet_domain->uet;
++	struct uet_pds_state *state = ep->pds;
++
++	if (!state || !uet->pds.state || !uet->pds.state->tx_batch_ops.prepare)
++		return false;
++
++	assert(!state->tx_batch);
++	batch->count = 0;
++	state->tx_batch = batch;
++	return true;
++}
++
++void uet_pds_tx_batch_end(struct uet_ep *ep, struct uet_pds_tx_batch *batch)
++{
++	struct uet_pds_state *state = ep->pds;
++
++	assert(state->tx_batch == batch);
++	state->tx_batch = NULL;
++	uet_pds_flush_tx_batch(ep->uet_domain->uet, batch);
++}
++
++static int uet_pds_send_pkt(struct uet_instance *uet, struct uet_pdc *pdc,
++			    struct uet_pdc_pkt *pdc_pkt, bool tx_pkt,
++			    bool is_rtx, struct uet_nic_tx_buffer *tx_buffer)
+ {
++	struct uet_nic *nic = UET_NIC(uet);
++	struct uet_pds_tx_batch *batch = pdc->owner ? pdc->owner->tx_batch : NULL;
++	struct uet_parsed_pkt tx_pp;
+ 	uint8_t *pkt_buf;
+ 	int pkt_buf_len;
+ 	uint8_t **pkt;
+@@ -476,7 +548,11 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
+ 	 * debug then do it now.
+ 	 */
+ 	if (pdc->sec_enabled == false) {
+-		if (*pp_parsed == false) {
++		if (tx_buffer) {
++			pkt = &tx_buffer->data;
++			pp = &tx_pp;
++		}
++		if (tx_buffer || *pp_parsed == false) {
+ 			rc = uet_parse_pkt(uet, *pkt, *pkt_len, pp);
+ 			if (rc != 0) {
+ 				UET_PDS_ERR("malformed %s packet",
+@@ -484,7 +560,10 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
+ 				return rc;
+ 			}
+ 
+-			*pp_parsed = true;
++			if (tx_buffer)
++				pdc_pkt->pkt_pp.pds_clear_psn = pp->pds_clear_psn;
++			else
++				*pp_parsed = true;
+ 		}
+ 
+ 		/* calculate the CRC (include src/dst IP and UDP) */
+@@ -508,9 +587,31 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
+ 			UET_PDS_ERR("PDC %u PSN %u random drop %s packet!",
+ 				    pdc->pdc_id, pp->pds_psn,
+ 				    (tx_pkt) ? "Tx" : "ACK");
++			if (tx_buffer)
++				nic->nic_tx_cancel(nic, tx_buffer);
++			return 0;
++		}
++
++		if (tx_buffer) {
++			uet_pds_pkt_dbg(uet, pp, true, is_rtx ?
++					"TX PACKET (retransmit)" : "TX PACKET");
++			size_t ip_offset = (uint8_t *)pp->ip - tx_buffer->data;
++			if (!batch)
++				return nic->nic_tx_submit(nic, tx_buffer, ip_offset,
++							  new_pkt_len);
++
++			rc = uet->pds.state->tx_batch_ops.prepare(nic, tx_buffer,
++								 ip_offset, new_pkt_len);
++			if (rc)
++				return rc;
++			batch->tokens[batch->count++] = tx_buffer->token;
++			if (batch->count == UET_NIC_TX_BATCH_MAX)
++				uet_pds_flush_tx_batch(uet, batch);
+ 			return 0;
+ 		}
+ 
++		/* Preserve order when a packet uses the ordinary NIC path. */
++		uet_pds_flush_tx_batch(uet, batch);
+ 		if (imp_shim_is_enabled())
+ 			return imp_shim_tx_pkt(UET_NIC(uet), *pkt, pp->ip,
+ 					       new_pkt_len);
+@@ -589,6 +690,7 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
+ 		return 0;
+ 	}
+ 
++	uet_pds_flush_tx_batch(uet, batch);
+ 	if (imp_shim_is_enabled())
+ 		return imp_shim_tx_pkt(UET_NIC(uet), new_pkt, pp->ip,
+ 				       new_pkt_len);
+@@ -596,6 +698,14 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
+ 	return uet_nic_tx_pkt(UET_NIC(uet), new_pkt, pp->ip, new_pkt_len);
+ }
+ 
++static inline int uet_pds_sec_tx_pkt(struct uet_instance *uet,
++				    struct uet_pdc *pdc,
++				    struct uet_pdc_pkt *pdc_pkt,
++				    bool tx_pkt, bool is_rtx)
++{
++	return uet_pds_send_pkt(uet, pdc, pdc_pkt, tx_pkt, is_rtx, NULL);
++}
++
+ /*
+  * Returns:
+  *   0, no valid packet available
+@@ -603,47 +713,41 @@ static int uet_pds_sec_tx_pkt(struct uet_instance *uet,
+  *   negative value corresponding to errno, err reading packet
+  */
+ static int uet_pds_sec_rx_pkt(struct uet_instance *uet,
+-			      uint8_t **pkt,
+-			      size_t *pkt_len)
++			      struct uet_nic_rx_buffer *buffer)
+ {
+-	int tag_len;
+-	int rc;
+-
+-	*pkt = NULL;
+-	*pkt_len = 0;
++	struct uet_nic *nic = UET_NIC(uet);
++	int tag_len, rc;
++
++	if (nic->nic_rx_acquire && !nic->lo_head) {
++		rc = nic->nic_rx_acquire(nic, buffer);
++		if (rc == 1)
++			goto decrypt;
++		if (rc != -EOPNOTSUPP)
++			return rc;
++	}
+ 
+-	/* check if packet is available */
+-	rc = uet_nic_rx_poll(UET_NIC(uet));
++	rc = uet_nic_rx_poll(nic);
+ 	if (rc != 1)
+ 		return rc;
+ 
+-	/* TODO: Remove this malloc... */
+-	/* allocate a receive packet buffer */
+-	*pkt = calloc(1, uet->nic.max_pkt_size);
+-	if (*pkt == NULL) {
++	buffer->data = calloc(1, nic->max_pkt_size);
++	if (!buffer->data) {
+ 		UET_PDS_ERR("failed to alloc Rx packet buffer");
+ 		return -ENOMEM;
+ 	}
+ 
+-	/* receive the packet */
+-	rc = uet_nic_rx_pkt(UET_NIC(uet),
+-			    *pkt,
+-			    uet->nic.max_pkt_size,
+-			    pkt_len);
++	rc = uet_nic_rx_pkt(nic, buffer->data, nic->max_pkt_size,
++			    &buffer->length);
+ 	if (rc != 1)
+-		goto err_exit;
+-
+-	/* decrypt the packet if the security header is present */
+-	rc = uet_sec_dec_pkt(uet, *pkt, *pkt_len, &tag_len);
+-	if (rc != 0)
+-		goto err_exit;
++		goto exit_error;
+ 
+-	return 1;
++decrypt:
++	rc = uet_sec_dec_pkt(uet, buffer->data, buffer->length, &tag_len);
++	if (rc == 0)
++		return 1;
+ 
+-err_exit:
+-	free(*pkt);
+-	*pkt = NULL;
+-	*pkt_len = 0;
++exit_error:
++	uet_nic_release_rx_buffer(&buffer->release, buffer->data);
+ 	return rc;
+ }
+ 
+@@ -713,8 +817,7 @@ static void uet_pds_free_pdc_pkt(struct uet_pdc_pkt *pdc_pkt)
+ 
+ 	if (pdc_pkt->ack_buf)
+ 		free(pdc_pkt->ack_buf);
+-	if (pdc_pkt->pkt_buf)
+-		free(pdc_pkt->pkt_buf);
++	uet_nic_release_rx_buffer(&pdc_pkt->rx_release, pdc_pkt->pkt_buf);
+ 	free(pdc_pkt);
+ }
+ 
+@@ -1698,6 +1801,9 @@ int uet_pds_initialize(struct uet_instance *uet)
+ 	/* seed random number generator for PDC close and packet drop */
+ 	srand(time(NULL));
+ 
++	rx_crc_copy = getenv("UET_RX_CRC_COPY") && !strcmp(getenv("UET_RX_CRC_COPY"), "1");
++	rx_crc_fault = getenv("UET_RX_CRC_FAULT") ? atoi(getenv("UET_RX_CRC_FAULT")) : 0;
++
+ 	/* configure the random PDC close threshold */
+ 	if (getenv("UET_PDC_CLOSE_THRESH")) {
+ 		pds_pdc_close_thresh =
+@@ -1752,7 +1858,7 @@ int uet_pds_initialize(struct uet_instance *uet)
+ 	uet->pds.max_ack_data	= UET_DEFAULT_PDS_MAX_ACK_DATA;
+ 	uet->pds.per_pkt_ack_enabled = UET_DEFAULT_PDS_PER_PKT_ACK_ENABLED;
+ 	uet->pds.ack_gen_min_pkt_add = UET_DEFAULT_PDS_ACK_GEN_MIN_PKT_ADD;
+-	uet->pds.ack_gen_trigger = UET_DEFAULT_PDS_ACK_GEN_PKT_TRIGGER;
++	uet->pds.ack_gen_trigger = 32 * 1024;
+ 
+ 	/* configure ack mode */
+ 	if (getenv("UET_PDS_PER_PKT_ACK_ENB")) {
+@@ -1823,8 +1929,14 @@ int uet_pds_ep_initialize(struct uet_ep *ep)
+ 
+ void uet_pds_ep_finalize(struct uet_ep *ep)
+ {
+-	if (ep->parent)
++	if (ep->parent && ep->pds) {
++		struct uet_pds_state *state = ep->pds;
++		if (state->fused_placements || state->injected_faults)
++			fprintf(stderr, "RX CRC context %u fused %llu rejected %llu injected %llu\n",
++				ep->context_slot, (unsigned long long)state->fused_placements,
++				(unsigned long long)state->fused_bad_crc, (unsigned long long)state->injected_faults);
+ 		uet_pdsm_destroy(ep->pds);
++	}
+ 	ep->pds = NULL;
+ }
+ 
+@@ -1955,6 +2067,7 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ {
+ 	struct uet_pds_state *state = uet_ep->pds;
+ 	struct uet_instance *uet;
++	struct uet_nic_tx_buffer tx_buffer;
+ 	struct uet_av_entry *av_entry;
+ 	struct uet_pdc_pkt *pdc_pkt;
+ 	uet_pds_pkt_type_t pds_pkt_type;
+@@ -1967,6 +2080,7 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	int rc, hdr_len, tx_bm_idx;
+ 	bool map_msg_id = false;
+ 	bool mapped_msg_id = false;
++	bool direct_tx;
+ 
+ 	uet = uet_ep->uet_domain->uet;
+ 	av_entry = (struct uet_av_entry *)dst_addr_handle;
+@@ -2111,18 +2225,38 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	 * - add support for gather iov send
+ 	 */
+ 
+-	pdc_pkt = uet_pds_alloc_pdc_pkt(uet->nic.max_pkt_size *
+-					((pdc->sec_enabled) ? 2 : 1), 0);
+-	if (pdc_pkt == NULL)
+-		return -ENOMEM;
+-
+-	/* reserve head space for security header if needed */
+-	pdc_pkt->pkt = (pdc->sec_enabled)
+-			? (pdc_pkt->pkt_buf + UET_SEC_MAX_HDR_LEN)
+-			: pdc_pkt->pkt_buf;
+-
+ 	ip_hdr_size = (pdc->is_ipv6) ? sizeof(struct ipv6hdr) :
+ 				       sizeof(struct iphdr);
++	hdr_len = sizeof(struct ethhdr) + ip_hdr_size +
++		  sizeof(struct uet_entropy) + sizeof(struct uet_pds_req) +
++		  ses_len;
++	direct_tx = uet->nic.nic_tx_acquire && pkt_len &&
++		    (flags & UET_PDS_FLAG_STABLE_PAYLOAD) &&
++		    !pdc->sec_enabled && !imp_shim_is_enabled();
++	if (direct_tx) {
++		rc = uet_pds_acquire_tx(&uet->nic, pkt, hdr_len, pkt_len,
++					&tx_buffer);
++		if (rc != 0)
++			return rc;
++		pdc_pkt = calloc(1, sizeof(*pdc_pkt) + hdr_len);
++		if (!pdc_pkt) {
++			uet->nic.nic_tx_cancel(&uet->nic, &tx_buffer);
++			return -ENOMEM;
++		}
++		pdc_pkt->pkt = tx_buffer.data;
++		memset(pdc_pkt->pkt, 0, hdr_len);
++		pdc_pkt->replay_payload = pkt;
++		pdc_pkt->replay_header_len = hdr_len;
++	} else {
++		pdc_pkt = uet_pds_alloc_pdc_pkt(uet->nic.max_pkt_size *
++					       (pdc->sec_enabled ? 2 : 1), 0);
++		if (!pdc_pkt)
++			return -ENOMEM;
++
++		/* Reserve space for the security header if needed. */
++		pdc_pkt->pkt = pdc_pkt->pkt_buf +
++			(pdc->sec_enabled ? UET_SEC_MAX_HDR_LEN : 0);
++	}
+ 
+ 	uet_build_eth_hdr((struct ethhdr *)pdc_pkt->pkt,
+ 			  pdc->dst_mac_addr, pdc->src_mac_addr,
+@@ -2138,12 +2272,6 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	ses_hdr = (pds_hdr + 1);
+ 	payload = ((uint8_t *)ses_hdr + ses_len);
+ 
+-	hdr_len = (sizeof(struct ethhdr) +
+-		   ip_hdr_size +
+-		   sizeof(struct uet_entropy) +
+-		   sizeof(struct uet_pds_req) +
+-		   ses_len);
+-
+ 	pdc_pkt->pkt_len = (hdr_len + pkt_len);
+ 
+ 	/* fill in the entropy header */
+@@ -2193,7 +2321,8 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	/* TODO: support for gather iov send */
+ 
+ 	memcpy(ses_hdr, ses, ses_len);
+-	memcpy(payload, pkt, pkt_len);
++	if (payload != pkt)
++		memcpy(payload, pkt, pkt_len);
+ 
+ 	/* build the IP header */
+ 	if (pdc->is_ipv6) {
+@@ -2229,16 +2358,15 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	    !bm_set(pdc->tx_bm, tx_bm_idx, pdc_pkt)) {
+ 		UET_PDS_ERR("PDC %u cannot track PSN %u at tx_bm index %d",
+ 			    pdc->pdc_id, pdc_pkt->psn, tx_bm_idx);
+-		uet_pds_free_pdc_pkt(pdc_pkt);
+-		return -EIO;
++		rc = -EIO;
++		goto cancel_tx;
+ 	}
+ 
+ 	if (map_msg_id) {
+ 		rc = uet_pdsm_map_msgid_pdc(state, msg_id, pdc);
+ 		if (rc != 0) {
+ 			bm_unset(pdc->tx_bm, tx_bm_idx);
+-			uet_pds_free_pdc_pkt(pdc_pkt);
+-			return rc;
++			goto cancel_tx;
+ 		}
+ 
+ 		pdc->active_msg_id = msg_id;
+@@ -2247,7 +2375,14 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	}
+ 
+ 	/* send the packet */
+-	rc = uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, false);
++	if (direct_tx) {
++		/* Keep the canonical headers before VPP translates IDs and
++		 * takes sole ownership of the frame. */
++		memcpy(pdc_pkt->replay_header, tx_buffer.data, hdr_len);
++		pdc_pkt->pkt = NULL;
++		rc = uet_pds_send_pkt(uet, pdc, pdc_pkt, true, false, &tx_buffer);
++	} else
++		rc = uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, false);
+ 	if (rc != 0) {
+ 		bm_unset(pdc->tx_bm, tx_bm_idx);
+ 		if (mapped_msg_id) {
+@@ -2257,8 +2392,7 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 				UET_PDS_ERR("PDC %u failed to roll back msg_id %u",
+ 					    pdc->pdc_id, msg_id);
+ 		}
+-		uet_pds_free_pdc_pkt(pdc_pkt);
+-		return rc;
++		goto cancel_tx;
+ 	}
+ 
+ 	pdc->next_psn++;
+@@ -2269,7 +2403,8 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	pdc->clear_pending_time = 0;
+ 
+ 	/* the packet was sent successfully */
+-	uet_pds_pkt_dbg(uet, &pdc_pkt->pkt_pp, true, "TX PACKET");
++	if (!direct_tx)
++		uet_pds_pkt_dbg(uet, &pdc_pkt->pkt_pp, true, "TX PACKET");
+ 
+ 	/* set this packet in the tx_bm */
+ 	UET_PDS_DBG("PDC %u tx_bm: base=%u clear_psn=%u psn=%u SET bit=%u",
+@@ -2331,6 +2466,52 @@ int uet_pds_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	}
+ 
+ 	return 0;
++
++cancel_tx:
++	if (direct_tx)
++		uet->nic.nic_tx_cancel(&uet->nic, &tx_buffer);
++	uet_pds_free_pdc_pkt(pdc_pkt);
++	return rc;
++}
++
++static struct uet_pds_req *uet_pds_tx_req_header(struct uet_pdc *pdc,
++					 struct uet_pdc_pkt *pdc_pkt)
++{
++	size_t ip_hdr_size = pdc->is_ipv6 ? sizeof(struct ipv6hdr) :
++					   sizeof(struct iphdr);
++
++	if (!pdc_pkt->replay_header_len)
++		return (struct uet_pds_req *)pdc_pkt->pkt_pp.pds;
++	return (struct uet_pds_req *)(pdc_pkt->replay_header +
++		sizeof(struct ethhdr) + ip_hdr_size + sizeof(struct uet_entropy));
++}
++
++static int uet_pds_retransmit(struct uet_instance *uet, struct uet_pdc *pdc,
++			      struct uet_pdc_pkt *pdc_pkt)
++{
++	struct uet_nic *nic = UET_NIC(uet);
++	struct uet_nic_tx_buffer tx_buffer;
++	size_t hdr_len = pdc_pkt->replay_header_len;
++	int rc;
++
++	if (!hdr_len)
++		return uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, true);
++
++	size_t payload_len = pdc_pkt->pkt_len - hdr_len;
++	rc = uet_pds_acquire_tx(nic, pdc_pkt->replay_payload, hdr_len,
++				payload_len, &tx_buffer);
++	if (rc != 0)
++		return rc;
++	memcpy(tx_buffer.data, pdc_pkt->replay_header, hdr_len);
++	if (tx_buffer.data + hdr_len != pdc_pkt->replay_payload)
++		memcpy(tx_buffer.data + hdr_len, pdc_pkt->replay_payload,
++		       payload_len);
++	rc = uet_pds_send_pkt(uet, pdc, pdc_pkt, true, true, &tx_buffer);
++	if (rc != 0)
++		nic->nic_tx_cancel(nic, &tx_buffer);
++	else
++		UET_PDS_INFO("TX rebuilt packet for retransmission");
++	return rc;
+ }
+ 
+ static int uet_pds_rtx_pkt(struct uet_instance *uet,
+@@ -2357,14 +2538,14 @@ static int uet_pds_rtx_pkt(struct uet_instance *uet,
+ 		return -EAGAIN;
+ 
+ 	/* set the retransmit flag in the PDS header */
+-	pds_hdr = (struct uet_pds_req *)pdc_pkt->pkt_pp.pds;
++	pds_hdr = uet_pds_tx_req_header(pdc, pdc_pkt);
+ 	pds_hdr->prlg.type_next_flags |=
+ 		htons((UET_PDS_REQ_FLAGS_RETX << UET_PDS_FLAGS_SHIFT) |
+ 		      (UET_PDS_REQ_FLAGS_AR << UET_PDS_FLAGS_SHIFT));
+ 	pdc_pkt->pkt_pp.pds_flags |= UET_PDS_REQ_FLAGS_RETX;
+ 
+ 	/* retransmit the packet */
+-	rc = uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, true);
++	rc = uet_pds_retransmit(uet, pdc, pdc_pkt);
+ 	if (rc != 0)
+ 		return rc;
+ 
+@@ -2372,7 +2553,8 @@ static int uet_pds_rtx_pkt(struct uet_instance *uet,
+ 
+ 	pdc_pkt->tx_retry_cnt++;
+ 
+-	uet_pds_pkt_dbg(uet, &pdc_pkt->pkt_pp, true, "TX PACKET (retransmit)");
++	if (!pdc_pkt->replay_header_len)
++		uet_pds_pkt_dbg(uet, &pdc_pkt->pkt_pp, true, "TX PACKET (retransmit)");
+ 
+ 	return 0;
+ }
+@@ -2420,10 +2602,11 @@ static int uet_pds_check_rtx_pkt(struct uet_instance *uet,
+ }
+ 
+ static int uet_pds_progress_tx_pkt(struct uet_ep *uet_ep,
+-				   struct uet_pdc *pdc,
+-				   struct uet_pdc_pkt *pdc_pkt)
++			    struct uet_instance *uet,
++			    uet_pkt_handle_t *err_pkt_handle,
++			    struct uet_pdc *pdc,
++			    struct uet_pdc_pkt *pdc_pkt)
+ {
+-	struct uet_instance *uet = uet_ep->uet_domain->uet;
+ 	uet_pkt_handle_t failed;
+ 	int rc;
+ 
+@@ -2546,7 +2729,8 @@ int uet_pds_progress_tx(struct uet_ep *uet_ep,
+ 		dlist_foreach_container_safe(&pdc->tx_pkt_list_head,
+ 					     struct uet_pdc_pkt, pdc_pkt,
+ 					     node, tmp2) {
+-			rc = uet_pds_progress_tx_pkt(uet_ep, pdc, pdc_pkt);
++			rc = uet_pds_progress_tx_pkt(uet_ep, uet, err_pkt_handle,
++						     pdc, pdc_pkt);
+ 
+ 			/* no retransmit, done with this PDC */
+ 			if (rc == 0)
+@@ -3160,7 +3344,8 @@ static int uet_pds_upcall_ses_rx_req(struct uet_instance *uet,
+ {
+ 	struct uet_pds_info pds_info;
+ 	uet_pds_next_hdr_t rsp_next_hdr;
+-	void *rsp_ses_hdr;
++	uint8_t rsp_ses_hdr[sizeof(struct uet_ses_rsp_d) +
++			    UET_DEFAULT_PDS_MAX_ACK_DATA] = { 0 };
+ 	size_t rsp_ses_hdr_len;
+ 	bool ses_nack, gtd_del;
+ 	int rc;
+@@ -3170,16 +3355,6 @@ static int uet_pds_upcall_ses_rx_req(struct uet_instance *uet,
+ 	pds_info.opsn  = pdc_pkt->pkt_pp.pds_psn;
+ 	pds_info.pdcid = pdc->pdc_id;
+ 
+-	/* allocate a buffer for the SES reponse data */
+-	rsp_ses_hdr = calloc(1, (sizeof(struct uet_ses_rsp_d) +
+-				 uet->pds.max_ack_data));
+-	if (rsp_ses_hdr == NULL) {
+-		UET_PDS_ERR("failed to alloc SES response buffer");
+-		uet_pds_tx_nack(uet, pdc, &pdc_pkt->pkt_pp,
+-				UET_NACK_NO_SES_MSG_AVAIL, 0);
+-		return -ENOMEM;
+-	}
+-
+ 	rc = uet->pds.upcall.rx_req((uet_pkt_handle_t)pdc_pkt, uet,
+ 				    &pdc_pkt->pkt_pp, &pds_info,
+ 				    &rsp_next_hdr, rsp_ses_hdr,
+@@ -3226,7 +3401,6 @@ static int uet_pds_upcall_ses_rx_req(struct uet_instance *uet,
+ 				UET_NACK_UNEXP_EVENT, 0);
+ 	}
+ 
+-	free(rsp_ses_hdr);
+ 	return rc;
+ }
+ 
+@@ -3483,12 +3657,12 @@ static int uet_pds_reestablish_start_psn(struct uet_instance *uet,
+ 		pdc_pkt->psn += delta;
+ 		pdc_pkt->pkt_pp.pds_psn = pdc_pkt->psn;
+ 
+-		pds_hdr = (struct uet_pds_req *)pdc_pkt->pkt_pp.pds;
++		pds_hdr = uet_pds_tx_req_header(pdc, pdc_pkt);
+ 		pds_hdr->psn = htonl(pdc_pkt->psn);
+ 
+ 		pdc_pkt->tx_retry_cnt = 0;
+ 
+-		if (uet_pds_sec_tx_pkt(uet, pdc, pdc_pkt, true, true) != 0)
++		if (uet_pds_retransmit(uet, pdc, pdc_pkt) != 0)
+ 			UET_PDS_ERR("PDC %u re-drive Tx failed (PSN %u)",
+ 				    pdc->pdc_id, pdc_pkt->psn);
+ 	}
+@@ -4213,8 +4387,7 @@ exit_err:
+ 
+ static int uet_pds_process_request(struct uet_instance *uet,
+ 				   struct uet_parsed_pkt *pp,
+-				   uint8_t *pkt,
+-				   int pkt_len)
++				   const struct uet_nic_rx_buffer *buffer)
+ {
+ 	struct uet_pdc_pkt *pdc_pkt;
+ 	struct uet_pdc *pdc;
+@@ -4237,10 +4410,9 @@ static int uet_pds_process_request(struct uet_instance *uet,
+ 
+ 	pdc_pkt->psn = pp->pds_psn;
+ 	pdc_pkt->msg_id = pp->ses_msg_id;
+-	pdc_pkt->pkt = pkt;
+-	pdc_pkt->pkt_len = pkt_len;
+-	pdc_pkt->pkt_buf = pkt;
+-	pdc_pkt->pkt_buf_len = pkt_len;
++	pdc_pkt->pkt = pdc_pkt->pkt_buf = buffer->data;
++	pdc_pkt->pkt_len = pdc_pkt->pkt_buf_len = buffer->length;
++	pdc_pkt->rx_release = buffer->release;
+ 	memcpy(&pdc_pkt->pkt_pp, pp, sizeof(*pp));
+ 	pdc_pkt->pkt_parsed = true;
+ 
+@@ -4357,6 +4529,7 @@ exit_err:
+ 	return rc;
+ }
+ 
++/* Consume a frame. PDS may keep it in the receive window. */
+ static struct uet_ep *uet_pds_context_owner(struct uet_ep *parent,
+ 					    const struct uet_parsed_pkt *pp)
+ {
+@@ -4381,6 +4554,8 @@ static struct uet_ep *uet_pds_context_owner(struct uet_ep *parent,
+ 			if (slot->peer_ipv4 == peer)
+ 				matches[count++] = slot->ep;
+ 		}
++        if (count & (count - 1))
++            hash = count / 2 + source_id / UET_PDC_MAX;
+ 		return count ? matches[hash % count] : NULL;
+ 	}
+ 
+@@ -4391,10 +4566,64 @@ static struct uet_ep *uet_pds_context_owner(struct uet_ep *parent,
+ 	return ep && ep->peer_ipv4 == peer ? ep : NULL;
+ }
+ 
++/* A read-only peek at the head of the ROD window. A successful placement
++ * is consumed synchronously; a CRC failure leaves the PDS window intact. */
++static bool uet_pds_try_rx_crc_copy(struct uet_parsed_pkt *pp,
++                                   const uint8_t *crc_start,
++                                   const uint8_t *crc_end, uint32_t *crc)
++{
++    struct uet_ses_req_std *ses = pp->ses;
++    struct uet_pds_state *state;
++    struct uet_pdc_pkt *old;
++    struct uet_pdc *pdc;
++    struct uet_rx_desc *rx;
++    uint8_t *payload = pp->payload;
++    uint8_t *dst;
++    uint32_t partial;
++
++    if (!rx_crc_copy || !pp->rx_context || pp->pds_type != UET_PDS_TYPE_ROD_REQ ||
++        (pp->pds_flags & UET_PDS_REQ_FLAGS_SYN) || pp->next_hdr != UET_HDR_REQ_STD ||
++        pp->ses_opcode != UET_TAGGED_SEND || pp->ses_payload_len < 1024 ||
++        payload < crc_start || payload > crc_end ||
++        crc_end - payload != pp->ses_payload_len)
++        return false;
++
++    state = pp->rx_context->pds;
++    if (uet_pdsm_get_pdc(state, pp->pds_dpdcid, false, &pdc) ||
++        pdc->state != PDC_STATE_ESTABLISHED || pdc->dpdcid != pp->pds_spdcid ||
++        pp->pds_psn != pdc->rx_bm_base_psn ||
++        !uet_pds_check_pkt_src(pdc, pp) || bm_get(pdc->rx_bm, 0, (void **)&old))
++        return false;
++
++    rx = uet_rx_crc_destination(pp, &dst);
++    if (!rx)
++        return false;
++    if (rx_crc_fault && !state->injected_faults) {
++        state->injected_faults++;
++        if (rx_crc_fault == 2) {
++            /* Change only the fragment offset, without repairing the CRC. */
++            ses->payload_len_msg_off = htonll(ntohll(ses->payload_len_msg_off) &
++                                            ~UET_SES_REQ_STD_MSG_OFF_MASK);
++            if (uet_rx_crc_destination(pp, &dst))
++                abort();
++            return false;
++        }
++        payload[0] ^= 1;
++    }
++    partial = crc32c_update(crc32c_init(), crc_start, payload - crc_start);
++    *crc = crc32c_finish(copy_crc32c_vector(partial, dst, payload, pp->ses_payload_len));
++    rx->desc_flags |= UET_RX_DESC_FLAG_RX_TENTATIVE;
++    pp->rx_preplaced = rx;
++    state->fused_placements++;
++    return true;
++}
++
+ /* Consume a frame. PDS may keep it in the receive window. */
+ static int uet_pds_rx_frame(struct uet_instance *uet, struct uet_ep *ep,
+-			    uint8_t *pkt, size_t pkt_len)
++			    const struct uet_nic_rx_buffer *buffer)
+ {
++	uint8_t *pkt = buffer->data;
++	size_t pkt_len = buffer->length;
+ 	struct uet_parsed_pkt pp;
+ 	bool pkt_is_ack, pkt_is_rd_rsp, pkt_is_ctrl, pkt_is_nack;
+ 	uint32_t crc;
+@@ -4430,7 +4659,9 @@ static int uet_pds_rx_frame(struct uet_instance *uet, struct uet_ep *ep,
+ 		    uet_pds_context_owner(ep->parent, &pp) != ep ||
+ 		    !(pkt_is_ack || pkt_is_nack || pkt_is_ctrl ||
+ 		      (pp.pds_type == UET_PDS_TYPE_ROD_REQ &&
+-		       pp.next_hdr == UET_HDR_REQ_STD && pp.ses_opcode == UET_SEND &&
++		       pp.next_hdr == UET_HDR_REQ_STD &&
++		       (pp.ses_opcode == UET_SEND ||
++			pp.ses_opcode == UET_TAGGED_SEND) &&
+ 		       uet_ep_context_matches(ep, &pp)))) {
+ 			rc = -EINVAL;
+ 			goto exit;
+@@ -4439,44 +4670,28 @@ static int uet_pds_rx_frame(struct uet_instance *uet, struct uet_ep *ep,
+ 	}
+ 
+ 	if (!pp.sec) {
+-		/* calculate the CRC (include src/dst IP and UDP) */
+-		if (pp.is_ipv6) {
+-			crc_start = ((uint8_t *)pp.ip + 8);
+-			crc = crc32c(crc_start,
+-				     (32 + pp.ip_payload_len - CRC_LEN));
+-		} else {
+-			crc_start = ((uint8_t *)pp.ip + 12);
+-			crc = crc32c(crc_start,
+-				     (8 + pp.ip_payload_len - CRC_LEN));
+-		}
+-
+-		/* verify the CRC */
+-		if (memcmp(&crc,
+-			   ((uint8_t *)pp.ip + pp.ip_len +
+-			    pp.ip_payload_len - CRC_LEN),
+-			   CRC_LEN) != 0) {
+-			UET_PDS_WARN("Rx packet CRC mismatch");
+-			rc = -EINVAL;
+-			goto exit;
+-		}
++	    const uint8_t *crc_end = (const uint8_t *)pp.ip + pp.ip_len +
++	        pp.ip_payload_len - CRC_LEN;
++	    crc_start = (uint8_t *)pp.ip + (pp.is_ipv6 ? 8 : 12);
++	    if (!uet_pds_try_rx_crc_copy(&pp, crc_start, crc_end, &crc))
++	        crc = crc32c(crc_start, crc_end - crc_start);
++	    if (memcmp(&crc, crc_end, CRC_LEN) != 0) {
++	        if (pp.rx_preplaced)
++	            uet_pds_rx_state(uet, &pp)->fused_bad_crc++;
++	        UET_PDS_WARN("Rx packet CRC mismatch");
++	        rc = -EINVAL;
++	        goto exit;
++	    }
+ 	}
+ 
+ 	uet_pds_pkt_dbg(uet, &pp, false, "RX PACKET");
+ 
+-	/* RUDI is connectionless and demuxed here by pds_type. The RUDI
+-	 * engine takes ownership of pkt.
+-	 */
+-	if ((pp.pds_type == UET_PDS_TYPE_RUDI_REQ) ||
+-	    (pp.pds_type == UET_PDS_TYPE_RUDI_RESP))
+-		return uet_pds_rudi_rx(uet, &pp, pkt, pkt_len);
+-
+-	/* UUD is connectionless and demuxed here by pds_type. The UUD
+-	 * engine takes ownership of pkt.
+-	 */
+-	if (pp.pds_type == UET_PDS_TYPE_UUD_REQ)
+-		return uet_pds_uud_rx(uet, &pp, pkt, pkt_len);
+-
+-	if (pkt_is_ack) {
++	if (pp.pds_type == UET_PDS_TYPE_RUDI_REQ ||
++	    pp.pds_type == UET_PDS_TYPE_RUDI_RESP) {
++		rc = uet_pds_rudi_rx(uet, &pp);
++	} else if (pp.pds_type == UET_PDS_TYPE_UUD_REQ) {
++		rc = uet_pds_uud_rx(uet, &pp);
++	} else if (pkt_is_ack) {
+ 
+ 		rc = uet_pds_process_ack(uet, &pp);
+ 
+@@ -4490,26 +4705,31 @@ static int uet_pds_rx_frame(struct uet_instance *uet, struct uet_ep *ep,
+ 
+ 	} else { /* request packet */
+ 
+-		rc = uet_pds_process_request(uet, &pp, pkt, pkt_len);
++		rc = uet_pds_process_request(uet, &pp, buffer);
+ 		if (rc == 0)
+ 			return 0;
+ 
+ 	}
+ 
+ exit:
+-	free(pkt);
++	uet_nic_release_rx_buffer(&buffer->release, pkt);
+ 	return rc;
+ }
+ 
+ int uet_pds_progress_rx(struct uet_instance *uet)
+ {
+-	uint8_t *pkt;
+-	size_t len;
+-	int rc = uet_pds_sec_rx_pkt(uet, &pkt, &len);
++	unsigned int budget = uet_max(1U, uet->nic.rx_progress_budget);
++	int rc;
+ 
+-	if (rc != 1)
+-		return rc;
+-	return uet_pds_rx_frame(uet, NULL, pkt, len);
++	do {
++		struct uet_nic_rx_buffer buffer = { 0 };
++
++		rc = uet_pds_sec_rx_pkt(uet, &buffer);
++		if (rc != 1)
++			return rc;
++		rc = uet_pds_rx_frame(uet, NULL, &buffer);
++	} while (rc == 0 && --budget);
++	return rc;
+ }
+ 
+ static bool uet_pds_context_frame_valid(const struct uet_instance *uet,
+@@ -4554,16 +4774,33 @@ int uet_ep_context_route(uet_ep_handle_t ep_handle, void *frame, size_t len,
+ int uet_pds_rx_context(struct uet_ep *ep, const void *frame, size_t len)
+ {
+ 	struct uet_instance *uet = ep->uet_domain->uet;
+-	uint8_t *pkt;
++	struct uet_nic_rx_buffer buffer = { .length = len };
+ 
+ 	if (!uet_pds_context_frame_valid(uet, frame, len))
+ 		return -EINVAL;
+-	/* PDS retains frames for ordering and ACK replay. */
+-	pkt = malloc(len);
+-	if (!pkt)
++	buffer.data = malloc(len);
++	if (!buffer.data)
+ 		return -ENOMEM;
+-	memcpy(pkt, frame, len);
+-	return uet_pds_rx_frame(uet, ep, pkt, len);
++	memcpy(buffer.data, frame, len);
++	return uet_pds_rx_frame(uet, ep, &buffer);
++}
++
++int uet_ep_context_rx_borrow(uet_ep_handle_t context,
++			     const struct uet_nic_rx_buffer *buffer)
++{
++	struct uet_ep *ep = context;
++
++	if (!buffer || !buffer->data || !buffer->release.fn)
++		return -EINVAL;
++	if (ep && ep->parent && ep->ep_state == UET_EP_ENABLED) {
++		struct uet_instance *uet = ep->uet_domain->uet;
++
++		if (uet_pds_context_frame_valid(uet, buffer->data, buffer->length))
++			return uet_pds_rx_frame(uet, ep, buffer);
++	}
++
++	uet_nic_release_rx_buffer(&buffer->release, buffer->data);
++	return -EINVAL;
+ }
+ 
+ void uet_pds_ep_close_wait(struct uet_ep *uet_ep)
+diff --git a/uet_pds.h b/uet_pds.h
+index 4aedb19..a9b5fe3 100644
+--- a/uet_pds.h
++++ b/uet_pds.h
+@@ -16,6 +16,7 @@
+ #include "uet_pkt_hdr.h"
+ #include "uet_api.h"
+ #include "uet_util.h"
++#include "uet_nic.h"
+ 
+ #define UET_PDS "UET_PDS"
+ 
+@@ -54,6 +55,7 @@ typedef enum {
+ 	UET_PDS_FLAG_EAGER_REQ    = 0x04, /* request eager length predition */
+ 	UET_PDS_FLAG_RETRANSMIT   = 0x08, /* retransmit of pkt  */
+ 	UET_PDS_FLAG_MAINTAIN_PDC = 0x10, /* don't allow PDC teardown */
++	UET_PDS_FLAG_STABLE_PAYLOAD = 0x20, /* payload valid until transport ACK */
+ } uet_pds_tx_flags_t;
+ 
+ /* pds tx som flags */
+@@ -340,5 +342,16 @@ struct uet_pds {
+ int uet_pds_init(struct uet_instance *uet);
+ int uet_pds_rx_context(struct uet_ep *ep, const void *frame, size_t len);
+ bool uet_ep_context_matches(struct uet_ep *ep, struct uet_parsed_pkt *pp);
++struct uet_rx_desc *uet_rx_crc_destination(struct uet_parsed_pkt *pp,
++					   uint8_t **destination);
++
++struct uet_pds_tx_batch {
++	uint32_t tokens[UET_NIC_TX_BATCH_MAX];
++	size_t count;
++};
++
++/* Collect a submission or a progression pass on the owning context. */
++bool uet_pds_tx_batch_begin(struct uet_ep *ep, struct uet_pds_tx_batch *batch);
++void uet_pds_tx_batch_end(struct uet_ep *ep, struct uet_pds_tx_batch *batch);
+ 
+ #endif /* _UET_PDS_H_ */
+diff --git a/uet_pds_rudi.c b/uet_pds_rudi.c
+index 6ab51cd..ce4222e 100644
+--- a/uet_pds_rudi.c
++++ b/uet_pds_rudi.c
+@@ -527,10 +527,7 @@ static int uet_rudi_rx_rsp(struct uet_instance *uet,
+ 	return 0;
+ }
+ 
+-int uet_pds_rudi_rx(struct uet_instance *uet,
+-		    struct uet_parsed_pkt *pp,
+-		    uint8_t *pkt,
+-		    size_t pkt_len)
++int uet_pds_rudi_rx(struct uet_instance *uet, struct uet_parsed_pkt *pp)
+ {
+ 	int rc;
+ 
+@@ -539,8 +536,6 @@ int uet_pds_rudi_rx(struct uet_instance *uet,
+ 	else
+ 		rc = uet_rudi_rx_rsp(uet, pp);
+ 
+-	free(pkt);
+-
+ 	return rc;
+ }
+ 
+diff --git a/uet_pds_rudi.h b/uet_pds_rudi.h
+index e867df3..b91d447 100644
+--- a/uet_pds_rudi.h
++++ b/uet_pds_rudi.h
+@@ -58,9 +58,8 @@ int uet_pds_rudi_progress_tx(struct uet_ep *uet_ep,
+ 			     uet_pkt_handle_t *err_pkt_handle);
+ 
+ /* Process a received RUDI packet (REQ or RSP). Dispatched from the PDS
+- * engine's uet_pds_progress_rx(). Takes full ownership of the packet!
++ * engine's uet_pds_progress_rx(). The caller retains the frame.
+  */
+-int uet_pds_rudi_rx(struct uet_instance *uet, struct uet_parsed_pkt *pp,
+-		    uint8_t *pkt, size_t pkt_len);
++int uet_pds_rudi_rx(struct uet_instance *uet, struct uet_parsed_pkt *pp);
+ 
+ #endif /* _UET_PDS_RUDI_H_ */
+diff --git a/uet_pds_sng.c b/uet_pds_sng.c
+index 1a5539f..e1b6303 100644
+--- a/uet_pds_sng.c
++++ b/uet_pds_sng.c
+@@ -946,7 +946,6 @@ int uet_pds_sng_progress_rx(struct uet_instance *uet)
+ 	struct uet_pds_sng_tx_state *pds_tx;
+ 	struct uet_pds_ack_state *ack_state;
+ 	struct uet_pds_info pds_info;
+-	void *rsp_ses_hdr;
+ 	size_t rsp_ses_hdr_len;
+ 	uet_pds_next_hdr_t rsp_next_hdr;
+ 	struct uet_pds_sng_state *pds_state;
+@@ -965,15 +964,6 @@ int uet_pds_sng_progress_rx(struct uet_instance *uet)
+ 		return -ENOMEM;
+ 	}
+ 
+-	/* allocate space for ses response header + ack data for read */
+-	rsp_ses_hdr = malloc(sizeof(struct uet_ses_rsp_d) +
+-			     uet->pds.max_ack_data);
+-	if (rsp_ses_hdr == NULL) {
+-		UET_API_PRINT_ERRNO("malloc");
+-		rc = -ENOMEM;
+-		goto exit;
+-	}
+-
+ 	/* receive the packet */
+ 	rc = uet_nic_rx_pkt(UET_NIC(uet), pkt, uet->nic.max_pkt_size,
+ 			    &rx_pkt_size);
+@@ -1082,6 +1072,8 @@ int uet_pds_sng_progress_rx(struct uet_instance *uet)
+ 		/* upcall for ses processing */
+ 		memset(&pds_info, 0, sizeof(struct uet_pds_info));
+ 		pds_info.opsn = ((struct uet_pds_req *)pp.pds)->psn;
++		uint8_t rsp_ses_hdr[sizeof(struct uet_ses_rsp_d) +
++				    UET_DEFAULT_PDS_MAX_ACK_DATA] = { 0 };
+ 		rc = ses_upcall->rx_req((uet_pkt_handle_t)pkt,
+ 					uet, &pp, &pds_info,
+ 					&rsp_next_hdr, rsp_ses_hdr,
+@@ -1099,8 +1091,6 @@ int uet_pds_sng_progress_rx(struct uet_instance *uet)
+ 	}
+ 
+ exit:
+-	if (rsp_ses_hdr)
+-		free(rsp_ses_hdr);
+ 	free(pkt);
+ 	return rc;
+ }
+diff --git a/uet_pds_uud.c b/uet_pds_uud.c
+index 8699c5a..b4a0f43 100644
+--- a/uet_pds_uud.c
++++ b/uet_pds_uud.c
+@@ -296,10 +296,7 @@ int uet_pds_uud_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 	return 0;
+ }
+ 
+-int uet_pds_uud_rx(struct uet_instance *uet,
+-		   struct uet_parsed_pkt *pp,
+-		   uint8_t *pkt,
+-		   size_t pkt_len)
++int uet_pds_uud_rx(struct uet_instance *uet, struct uet_parsed_pkt *pp)
+ {
+ 	struct uet_pds_info pds_info;
+ 	uet_pds_next_hdr_t rsp_next_hdr;
+@@ -327,7 +324,5 @@ int uet_pds_uud_rx(struct uet_instance *uet,
+ 
+ 	UET_PDS_DBG("UUD RX REQ delivered (no response)");
+ 
+-	free(pkt);
+-
+ 	return rc;
+ }
+diff --git a/uet_pds_uud.h b/uet_pds_uud.h
+index 6c6d9f4..42a4537 100644
+--- a/uet_pds_uud.h
++++ b/uet_pds_uud.h
+@@ -45,9 +45,8 @@ int uet_pds_uud_tx_pkt(uet_pkt_handle_t tx_pkt_handle,
+ 
+ /* Process a received UUD packet. Dispatched from the PDS engine's
+  * uet_pds_progress_rx(). Delivers the untagged send and sends no response.
+- * Takes full ownership of the packet!
++ * The caller retains the frame.
+  */
+-int uet_pds_uud_rx(struct uet_instance *uet, struct uet_parsed_pkt *pp,
+-		   uint8_t *pkt, size_t pkt_len);
++int uet_pds_uud_rx(struct uet_instance *uet, struct uet_parsed_pkt *pp);
+ 
+ #endif /* _UET_PDS_UUD_H_ */
+diff --git a/util/bitmap.c b/util/bitmap.c
+index 553620a..04d6fdb 100644
+--- a/util/bitmap.c
++++ b/util/bitmap.c
+@@ -205,10 +205,10 @@ void bm_shift_right(struct bitmap *bm, int s)
+ 		bm->bit_arr[bm->bit_arr_len - 1 - i] = 0;
+ 
+ 	/* shift the data pointer array */
+-	for (i = 0; i < (bm->size - s); i++)
+-		bm->data_arr[i] = bm->data_arr[i + s];
+-	for (i = (bm->size - s); i < bm->size; i++)
+-		bm->data_arr[i] = NULL;
++	size_t remaining = (size_t)(bm->size - s);
++	memmove(bm->data_arr, bm->data_arr + s,
++	        remaining * sizeof(*bm->data_arr));
++	memset(bm->data_arr + remaining, 0, (size_t)s * sizeof(*bm->data_arr));
+ }
+ 
+ /*
+diff --git a/util/crc32c.c b/util/crc32c.c
+index 4406fdc..c4888d3 100644
+--- a/util/crc32c.c
++++ b/util/crc32c.c
+@@ -23,10 +23,34 @@
+  */
+ 
+ #include <stdint.h>
++#include <string.h>
+ #include <arpa/inet.h>
+ 
+ #include "crc32c.h"
+ 
++/* Use only instructions enabled for the compiler's target. Generic builds
++ * retain the portable implementation; there is no runtime CPU dispatch.
++ */
++#if defined(__SSE4_2__)
++#include <nmmintrin.h>
++#if defined(__x86_64__) && defined(__PCLMUL__)
++#include <wmmintrin.h>
++#endif
++#define crc32c_u8 _mm_crc32_u8
++#define crc32c_u32 _mm_crc32_u32
++#if defined(__x86_64__)
++#define crc32c_u64 _mm_crc32_u64
++#endif
++#elif defined(__ARM_FEATURE_CRC32)
++#include <arm_acle.h>
++#define crc32c_u8 __crc32cb
++#define crc32c_u32 __crc32cw
++#if defined(__aarch64__)
++#define crc32c_u64 __crc32cd
++#endif
++#endif
++
++#ifndef crc32c_u8
+ /*
+  * This is the CRC-32C table
+  * Generated with:
+@@ -102,10 +126,10 @@ static const uint32_t crc32c_table[256] = {
+ 	0x79B737BAL, 0x8BDCB4B9L, 0x988C474DL, 0x6AE7C44EL,
+ 	0xBE2DA0A5L, 0x4C4623A6L, 0x5F16D052L, 0xAD7D5351L
+ };
++#endif
+ 
+ /*
+- * Steps through buffer one byte at at time, calculates reflected
+- * crc using table.
++ * CRC32C state has the same representation in the instruction and table paths.
+  */
+ 
+ uint32_t crc32c_init(void)
+@@ -113,12 +137,93 @@ uint32_t crc32c_init(void)
+ 	return ~0;
+ }
+ 
++#if defined(__SSE4_2__) && defined(__x86_64__) && defined(__PCLMUL__)
++enum { CRC32C_LANE_BYTES = 336, CRC32C_JUMBO_LANE_BYTES = 2728 };
++
++static inline uint32_t crc32c_three_lanes(uint32_t crc, const uint8_t *data,
++					 unsigned int lane_bytes,
++					 uint32_t a_shift, uint32_t b_shift)
++{
++	uint64_t a = crc, b = 0, c = 0;
++
++#pragma GCC unroll 4
++	for (unsigned int i = 0; i < lane_bytes; i += 8) {
++		uint64_t x, y, z;
++
++		memcpy(&x, data + i, sizeof(x));
++		memcpy(&y, data + lane_bytes + i, sizeof(y));
++		memcpy(&z, data + 2 * lane_bytes + i, sizeof(z));
++		a = _mm_crc32_u64(a, x);
++		b = _mm_crc32_u64(b, y);
++		c = _mm_crc32_u64(c, z);
++	}
++
++	/* In reflected order, each multiply constant is the CRC state
++	 * obtained by advancing 1 by (trailing_bits - 64) zero bits.
++	 * The final crc32q reduces the XOR of the two products.
++	 */
++	__m128i a_fold = _mm_clmulepi64_si128(_mm_cvtsi64_si128(a),
++						_mm_cvtsi64_si128(a_shift), 0);
++	__m128i b_fold = _mm_clmulepi64_si128(_mm_cvtsi64_si128(b),
++						_mm_cvtsi64_si128(b_shift), 0);
++	uint64_t fold = _mm_cvtsi128_si64(_mm_xor_si128(a_fold, b_fold));
++
++	return (uint32_t)(_mm_crc32_u64(0, fold) ^ c);
++}
++#endif
++
+ uint32_t crc32c_update(uint32_t crc,
+ 		       const uint8_t *data,
+ 		       uint32_t length)
+ {
++#ifdef crc32c_u8
++#if defined(__SSE4_2__) && defined(__x86_64__) && defined(__PCLMUL__)
++	while (length >= 3 * CRC32C_JUMBO_LANE_BYTES) {
++		crc = crc32c_three_lanes(crc, data, CRC32C_JUMBO_LANE_BYTES,
++					0x5d4c91fcU, 0x7b454cb3U);
++		data += 3 * CRC32C_JUMBO_LANE_BYTES;
++		length -= 3 * CRC32C_JUMBO_LANE_BYTES;
++	}
++	while (length >= 3 * CRC32C_LANE_BYTES) {
++		crc = crc32c_three_lanes(crc, data, CRC32C_LANE_BYTES,
++					0xcec3662eU, 0xa60ce07bU);
++		data += 3 * CRC32C_LANE_BYTES;
++		length -= 3 * CRC32C_LANE_BYTES;
++	}
++#endif
++	/* memcpy permits unaligned input without violating aliasing rules.
++	 * CRC instructions consume the least significant byte first.
++	 */
++#ifdef crc32c_u64
++	while (length >= sizeof(uint64_t)) {
++		uint64_t word;
++
++		memcpy(&word, data, sizeof(word));
++#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++		word = __builtin_bswap64(word);
++#endif
++		crc = (uint32_t)crc32c_u64(crc, word);
++		data += sizeof(word);
++		length -= sizeof(word);
++	}
++#endif
++	while (length >= sizeof(uint32_t)) {
++		uint32_t word;
++
++		memcpy(&word, data, sizeof(word));
++#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++		word = __builtin_bswap32(word);
++#endif
++		crc = crc32c_u32(crc, word);
++		data += sizeof(word);
++		length -= sizeof(word);
++	}
++	while (length--)
++		crc = crc32c_u8(crc, *data++);
++#else
+ 	while (length--)
+ 		crc = crc32c_table[(crc ^ *data++) & 0xFFL] ^ (crc >> 8);
++#endif
+ 
+ 	return crc;
+ }
+diff --git a/util/crc32c_copy_x86.h b/util/crc32c_copy_x86.h
+new file mode 100644
+index 0000000..606ad3b
+--- /dev/null
++++ b/util/crc32c_copy_x86.h
+@@ -0,0 +1,94 @@
++/* Derived from the fast-crc32 v4e generator (SSE, CRC32C).
++ * Adapted to write the loaded vectors to the destination.
++ * See crc32c_copy_x86.LICENSE.
++ */
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <nmmintrin.h>
++#include <wmmintrin.h>
++
++#define clmul_lo(a, b) (_mm_clmulepi64_si128((a), (b), 0))
++#define clmul_hi(a, b) (_mm_clmulepi64_si128((a), (b), 17))
++
++static uint32_t copy_crc32c_vector(uint32_t crc0, uint8_t *dst, const uint8_t *buf, size_t len) {
++  for (; len && ((uintptr_t)buf & 7); --len) {
++    uint8_t byte = *buf++;
++    *dst++ = byte;
++    crc0 = _mm_crc32_u8(crc0, byte);
++  }
++  if (((uintptr_t)buf & 8) && len >= 8) {
++    uint64_t word;
++    memcpy(&word, buf, sizeof(word));
++    memcpy(dst, &word, sizeof(word));
++    crc0 = _mm_crc32_u64(crc0, word);
++    buf += 8;
++    dst += 8;
++    len -= 8;
++  }
++  if (len >= 64) {
++    const uint8_t *end = buf + len;
++    const uint8_t *limit = buf + len - 64;
++    /* First vector chunk. */
++    __m128i x0 = _mm_loadu_si128((const __m128i*)buf), y0;
++    __m128i x1 = _mm_loadu_si128((const __m128i*)(buf + 16)), y1;
++    __m128i x2 = _mm_loadu_si128((const __m128i*)(buf + 32)), y2;
++    __m128i x3 = _mm_loadu_si128((const __m128i*)(buf + 48)), y3;
++    __m128i k;
++    _mm_storeu_si128((__m128i *)(dst + 0), x0);
++    _mm_storeu_si128((__m128i *)(dst + 16), x1);
++    _mm_storeu_si128((__m128i *)(dst + 32), x2);
++    _mm_storeu_si128((__m128i *)(dst + 48), x3);
++    k = _mm_setr_epi32(0x740eef02, 0, 0x9e4addf8, 0);
++    x0 = _mm_xor_si128(_mm_cvtsi32_si128(crc0), x0);
++    buf += 64;
++    dst += 64;
++    /* Main loop. */
++    while (buf <= limit) {
++      y0 = clmul_lo(x0, k), x0 = clmul_hi(x0, k);
++      y1 = clmul_lo(x1, k), x1 = clmul_hi(x1, k);
++      y2 = clmul_lo(x2, k), x2 = clmul_hi(x2, k);
++      y3 = clmul_lo(x3, k), x3 = clmul_hi(x3, k);
++      __m128i d0 = _mm_loadu_si128((const __m128i*)buf);
++      _mm_storeu_si128((__m128i *)(dst + 0), d0);
++      x0 = _mm_xor_si128(x0, _mm_xor_si128(y0, d0));
++      __m128i d1 = _mm_loadu_si128((const __m128i*)(buf + 16));
++      _mm_storeu_si128((__m128i *)(dst + 16), d1);
++      x1 = _mm_xor_si128(x1, _mm_xor_si128(y1, d1));
++      __m128i d2 = _mm_loadu_si128((const __m128i*)(buf + 32));
++      _mm_storeu_si128((__m128i *)(dst + 32), d2);
++      x2 = _mm_xor_si128(x2, _mm_xor_si128(y2, d2));
++      __m128i d3 = _mm_loadu_si128((const __m128i*)(buf + 48));
++      _mm_storeu_si128((__m128i *)(dst + 48), d3);
++      x3 = _mm_xor_si128(x3, _mm_xor_si128(y3, d3));
++      buf += 64;
++      dst += 64;
++    }
++    /* Reduce x0 ... x3 to just x0. */
++    k = _mm_setr_epi32(0xf20c0dfe, 0, 0x493c7d27, 0);
++    y0 = clmul_lo(x0, k), x0 = clmul_hi(x0, k);
++    y2 = clmul_lo(x2, k), x2 = clmul_hi(x2, k);
++    y0 = _mm_xor_si128(y0, x1), x0 = _mm_xor_si128(x0, y0);
++    y2 = _mm_xor_si128(y2, x3), x2 = _mm_xor_si128(x2, y2);
++    k = _mm_setr_epi32(0x3da6d0cb, 0, 0xba4fc28e, 0);
++    y0 = clmul_lo(x0, k), x0 = clmul_hi(x0, k);
++    y0 = _mm_xor_si128(y0, x2), x0 = _mm_xor_si128(x0, y0);
++    /* Reduce 128 bits to 32 bits, and multiply by x^32. */
++    crc0 = _mm_crc32_u64(0, _mm_extract_epi64(x0, 0));
++    crc0 = _mm_crc32_u64(crc0, _mm_extract_epi64(x0, 1));
++    len = end - buf;
++  }
++  for (; len >= 8; buf += 8, dst += 8, len -= 8) {
++    uint64_t word;
++    memcpy(&word, buf, sizeof(word));
++    memcpy(dst, &word, sizeof(word));
++    crc0 = _mm_crc32_u64(crc0, word);
++  }
++  for (; len; --len) {
++    uint8_t byte = *buf++;
++    *dst++ = byte;
++    crc0 = _mm_crc32_u8(crc0, byte);
++  }
++  return crc0;
++}
+diff --git a/util/uet_util.h b/util/uet_util.h
+index fa55751..cdbdddc 100644
+--- a/util/uet_util.h
++++ b/util/uet_util.h
+@@ -60,6 +60,7 @@ struct uet_rw_lock {
+ /* parsed uet packet                                         */
+ /*   - ptr's to headers can be NULL if header is not present */
+ struct uet_parsed_pkt {
++	struct uet_rx_desc *rx_preplaced;
+ 	struct uet_ep *rx_context; /* optional, already validated by ingress */
+ 	uint16_t pkt_len;                  /* total length of received packet */
+ 	void *eth;
