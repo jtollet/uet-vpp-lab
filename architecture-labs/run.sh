@@ -99,7 +99,7 @@ run_steering() {
 run_native() {
     if [[ $install_deps == 1 ]]; then
         sudo apt-get install -y clang cmake ninja-build python3-ply autoconf automake \
-            libtool pkg-config libnuma-dev libssl-dev libsubunit-dev iproute2
+            libtool pkg-config libnuma-dev libssl-dev libsubunit-dev iproute2 patch
     fi
     local flags
     flags=$(grep -m1 '^flags' /proc/cpuinfo)
@@ -109,6 +109,7 @@ run_native() {
     tar -xf uet-vpp-native-preview-0.1.0.tar.gz
     local kit="$root/kit/uet-vpp-native-preview-0.1.0"
     local build="$root/build"
+    patch --batch --silent -d "$kit" -p0 < "$script_dir/native-lab.patch"
     JOBS="$jobs" bash "$kit/build.sh" "$build"
     local smoke="$kit/smoke.py"
     local workers=(--workers 1)
@@ -117,10 +118,6 @@ run_native() {
         workers=(--workers 2 --tx-loan)
     fi
     if (( inspect )); then
-        # Apply the console hooks to a copy of the verified archive's lab driver.
-        patch --batch --silent -o "$root/kit/smoke-inspect.py" "$smoke" \
-            "$script_dir/native-console.patch"
-        smoke="$root/kit/smoke-inspect.py"
         workers+=(--inspect "$script_dir/console.sh")
     fi
     sudo python3 "$smoke" "$build" "${workers[@]}"

@@ -36,7 +36,7 @@ case "$mode/$phase" in
         printf 'Try show uet, show interface memif70/0, and show trace max 16 if tracing was armed.\n'
         ;;
     native/before)
-        printf 'Try show threads and trace add af-packet-input 16 on the peer you want to observe.\n'
+        printf 'Try show memif, show threads and trace add memif-input 16 on the peer you want to observe.\n'
         ;;
     native/after)
         printf 'Try test uet native contexts stats and test uet native fabric worker 1 stats.\n'
