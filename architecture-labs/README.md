@@ -23,6 +23,24 @@ Run one lab at a time. Each needs at least four available logical CPUs. For VFIO
 
 The script uses sudo to install build dependencies and start the labs. Set `UET_LAB_INSTALL_DEPS=0` if they are already installed. `JOBS` controls build parallelism. Builds go under `~/uet-architecture-lab` by default. Set `UET_LAB_ROOT` to use a different path without whitespace. The tests print their report locations and preserve local logs. Review those logs before sharing them because they can contain local paths.
 
+## Open the VPP CLI
+
+Append `--inspect` to a run command in the table, for example:
+
+```sh
+bash architecture-labs/run.sh steering --inspect
+```
+
+The runner pauses before traffic and before cleanup. At each pause, enter `a` or `b` to open that peer’s VPP CLI. Type `quit` in VPP to return to the runner. Press Enter at the first pause to send traffic. At the second pause, Enter stops the lab. Use Space to advance the pager or run `set terminal pager off` in the CLI to display the full output.
+
+| Lab | Before traffic | After traffic |
+| --- | --- | --- |
+| Steering | `show memif` to check the virtual link. The runner arms its own trace for each test. | `show uet`, `show errors`, `show trace max 16` on VPP A. |
+| VFIO | `trace add memif-input 16` on VPP B. | `show trace max 16` on B and `show uet` on either peer. |
+| Native | `show threads` and `trace add af-packet-input 16` on VPP B. | `show trace max 16`, `test uet native contexts stats`, and `test uet native fabric worker 1 stats`. |
+
+With six or more available CPUs, the native CLI pauses are in the two-worker run. You can also inspect the second worker with `test uet native fabric worker 2 stats`.
+
 ## Sources
 
 - Steering uses the [observability kit v1.0.3](https://github.com/jtollet/uet-vpp-lab/releases/tag/v1.0.3).

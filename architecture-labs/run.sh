@@ -4,10 +4,11 @@ set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: bash architecture-labs/run.sh {steering|vfio|native}
+Usage: bash architecture-labs/run.sh {steering|vfio|native} [--inspect]
 
 Run one lab on Ubuntu x86-64 with sudo. The runner builds pinned public
 sources, verifies traffic between two local endpoints, and stops the lab.
+With --inspect, open either VPP CLI before traffic and before cleanup.
 JOBS defaults to 4 and UET_LAB_ROOT defaults to ~/uet-architecture-lab.
 Set UET_LAB_INSTALL_DEPS=0 on a host with the build tools already installed.
 USAGE
@@ -23,7 +24,15 @@ case "${1:-}" in
     steering|vfio|native) mode=$1 ;;
     *) usage >&2; exit 2 ;;
 esac
-[[ $# == 1 ]] || die "Pass one lab name."
+inspect=0
+if [[ $# == 2 && $2 == --inspect ]]; then
+    [[ -t 0 ]] || die "Run --inspect in an interactive terminal."
+    inspect=1
+elif [[ $# != 1 ]]; then
+    usage >&2
+    exit 2
+fi
+script_dir=$(cd "$(dirname "$0")" && pwd -P)
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die "Use x86-64 Linux."
 (( EUID != 0 )) || die "Run as your regular user. The launcher uses sudo when needed."
 (( $(nproc) >= 4 )) || die "Make at least four logical CPUs available to the lab."
@@ -54,6 +63,13 @@ release_assets() {
     awk -v file="$archive" '$2 == file || $2 == "*" file' SHA256SUMS | sha256sum -c
 }
 
+inspect_vpp_pair() {
+    local phase=$1 prefix=$2 runtime=$3 libpath
+    libpath=$(dirname "$(find "$prefix/lib" -name libvppinfra.so -print -quit)")
+    bash "$script_dir/console.sh" "$mode" "$phase" "$prefix/bin/vppctl" "$libpath" \
+        "$runtime/a/cli.sock" "$runtime/b/cli.sock"
+}
+
 run_steering() {
     if [[ $install_deps == 1 ]]; then
         sudo apt-get install -y unzip
@@ -66,9 +82,18 @@ run_steering() {
     UET_LAB_INSTALL_DEPS="$install_deps" JOBS="$jobs" bash "$kit/build.sh" "$build"
     trap 'sudo python3 "$root/kit/public-uet-vpp-lab/lab.py" --root "$root/build" down' EXIT
     sudo python3 "$kit/lab.py" --root "$build" up
+    local runtime
+    if (( inspect )); then
+        runtime=$(sudo python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["runtime"])' \
+            "$build/lab-state.json")
+        inspect_vpp_pair before "$build/vpp-install" "$runtime"
+    fi
     sudo python3 "$kit/lab.py" --root "$build" run --loss 0
     sudo python3 "$kit/lab.py" --root "$build" cli a show uet
     sudo python3 "$kit/lab.py" --root "$build" run --loss 0.01
+    if (( inspect )); then
+        inspect_vpp_pair after "$build/vpp-install" "$runtime"
+    fi
 }
 
 run_native() {
@@ -85,10 +110,20 @@ run_native() {
     local kit="$root/kit/uet-vpp-native-preview-0.1.0"
     local build="$root/build"
     JOBS="$jobs" bash "$kit/build.sh" "$build"
-    sudo python3 "$kit/smoke.py" "$build" --workers 1
+    local smoke="$kit/smoke.py"
+    local workers=(--workers 1)
     if (( $(nproc) >= 6 )); then
-        sudo python3 "$kit/smoke.py" "$build" --workers 2 --tx-loan
+        sudo python3 "$smoke" "$build" --workers 1
+        workers=(--workers 2 --tx-loan)
     fi
+    if (( inspect )); then
+        # Apply the console hooks to a copy of the verified archive's lab driver.
+        patch --batch --silent -o "$root/kit/smoke-inspect.py" "$smoke" \
+            "$script_dir/native-console.patch"
+        smoke="$root/kit/smoke-inspect.py"
+        workers+=(--inspect "$script_dir/console.sh")
+    fi
+    sudo python3 "$smoke" "$build" "${workers[@]}"
 }
 
 fetch_at() {
@@ -182,11 +217,17 @@ run_vfio() {
     sudo "$scripts/vfio-vpp-lab.sh" stop "$root" "$prefix"
     sudo env UET_LAB_LINK=memif UET_LAB_TRACE=0 \
         "$scripts/vfio-vpp-lab.sh" start "$root" "$prefix"
+    if (( inspect )); then
+        inspect_vpp_pair before "$prefix" "$root/runtime"
+    fi
     bash "$scripts/validate-vfio-guests.sh" "$root" </dev/null
     local vpp_lib
     vpp_lib=$(dirname "$(find "$prefix/lib" -name libvppinfra.so -print -quit)")
     sudo env "LD_LIBRARY_PATH=$vpp_lib" "$prefix/bin/vppctl" \
         -s "$root/runtime/a/cli.sock" show uet
+    if (( inspect )); then
+        inspect_vpp_pair after "$prefix" "$root/runtime"
+    fi
 }
 
 case "$mode" in

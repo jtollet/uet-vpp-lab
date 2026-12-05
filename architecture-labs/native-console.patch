@@ -1,0 +1,72 @@
+--- smoke.py
++++ smoke-inspect.py
+@@ -8,6 +8,7 @@
+ from pathlib import Path
+ import re
+ import select
++import signal
+ import subprocess
+ import tempfile
+ import time
+@@ -37,12 +38,17 @@
+             proc.wait(timeout=5)
+
+ 
++def stop_on_signal(signum, _frame):
++    raise SystemExit(128 + signum)
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("build", type=Path)
+     parser.add_argument("--workers", type=int, choices=(1, 2), default=2)
+     parser.add_argument("--results", type=Path)
+     parser.add_argument("--tx-loan", action="store_true", help="test the provider's application TX loan API")
++    parser.add_argument("--inspect", type=Path, metavar="CONSOLE_HELPER")
+     args = parser.parse_args()
+     if os.geteuid() != 0:
+         parser.error("Run with sudo to create the isolated network namespaces")
+@@ -72,6 +78,9 @@
+     flows_per_direction = args.workers * flows_per_worker
+     vpps = {}
+
++    # Let ExitStack release the lab even if its interactive terminal closes.
++    signal.signal(signal.SIGHUP, stop_on_signal)
++    signal.signal(signal.SIGTERM, stop_on_signal)
+     with ExitStack() as stack:
+         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="uetp-", dir="/tmp")))
+
+@@ -82,6 +91,11 @@
+             if marker and marker not in text:
+                 raise RuntimeError(f"{command}: {text}")
+             return text
++
++        def inspect(phase):
++            if args.inspect:
++                subprocess.run(["bash", str(args.inspect), "native", phase, str(prefix / "bin/vppctl"),
++                                str(sdk_lib), str(tmp / "a.ctl"), str(tmp / "b.ctl")], check=True)
+
+         for ns in names:
+             run("ip", "netns", "add", ns)
+@@ -154,6 +168,7 @@
+                 maps = Path(f"/proc/{client.pid}/maps").read_text()
+                 assert "/libuet-fi.so" in maps and "/libuet_fabric.so" not in maps
+
++        inspect("before")
+         operations = 32
+         bytes_per_message = 4096
+         start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) + 500_000_000
+@@ -171,9 +186,12 @@
+             client.stdin.close()
+             assert client.wait(timeout=10) == 0, log.read_text()
+             cli(side, f"test uet native fabric worker {worker} stats", f"completions {2 * flows_per_worker * operations}")
++        for side in "ab":
++            cli(side, "test uet native contexts stats")
++        inspect("after")
++        for side, worker in clients:
+             cli(side, f"test uet native fabric worker {worker} close", "OFI channel closed")
+         for side in "ab":
+-            cli(side, "test uet native contexts stats")
+             cli(side, "test uet native contexts close", "contexts closed")
+
+     report = {"passed": True, "vpp_instances": 2, "workers_per_vpp": args.workers,
