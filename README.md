@@ -20,6 +20,8 @@ The five experiments cover:
 - Reordered original requests without nsim packet loss.
 - A congested return queue, followed by ingress policing of competing UDP traffic.
 
+The [architecture labs](architecture-labs/) also cover QEMU vfio-user and native UET termination in VPP.
+
 ## Run the lab
 
 Use Ubuntu Linux with at least four available logical CPUs and sudo access.
