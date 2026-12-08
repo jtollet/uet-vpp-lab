@@ -76,7 +76,7 @@ In the loss run, `a-show-errors.txt` recorded 99 drops under `Network loss simul
 
 Use this design to test a guest application and the virtual device interface. QEMU presents a PCI function to the guest. The guest's `uet_ref` kernel module and Verbs provider drive it. The host device model serves QEMU over a Unix socket using vfio-user, maps guest memory, and runs the reference transport in a progress thread. A VPP NIC shim exchanges packets with VPP over SSVM. The virtual device model and VPP have separate buffer pools, so this path includes packet copies.
 
-Peer pings check the separate Linux control path. Verbs transfers also exercise the virtual device, UET and VPP. The [VPP-backed Verbs library (#162)](https://github.com/ultraethernet/uet-ref-prov/pull/162) is merged upstream. The [VFIO packet backend (#169)](https://github.com/ultraethernet/uet-ref-prov/pull/169) is ready for review and has not been merged. The lab pins it at `8180ed5`; that tested source also contains the still-open [provider ring-consumer fix (#170)](https://github.com/ultraethernet/uet-ref-prov/pull/170) and [UUD test receive-rearm fix (#181)](https://github.com/ultraethernet/uet-ref-prov/pull/181).
+Peer pings check the separate Linux control path. Verbs transfers also exercise the virtual device, UET and VPP. The VPP-backed Verbs library is available upstream. The [VFIO packet backend (#169)](https://github.com/ultraethernet/uet-ref-prov/pull/169) is ready for review and has not been merged. The lab pins it at `8180ed5`; that tested source also contains the still-open [provider ring-consumer fix (#170)](https://github.com/ultraethernet/uet-ref-prov/pull/170) and [UUD test receive-rearm fix (#181)](https://github.com/ultraethernet/uet-ref-prov/pull/181).
 
 Use Ubuntu 26.04 with `/dev/kvm` and QEMU exposing `vfio-user-pci`. If the host is a VM, enable nested KVM. Allow 16 GiB of RAM for the host and two 4 GiB guests. The runner builds a kernel for the guests, provisions two copy-on-write disks, then restarts the guests with their UET devices. The [PR #169 validation record](https://github.com/ultraethernet/uet-ref-prov/pull/169) describes current-head tests and their limits.
 
@@ -106,7 +106,7 @@ On the current pinned commit, VPP A delivered and released 6,292 RX packets, wit
               +---------------- memif ---------------+
 ```
 
-The goal is to use the UEC reference implementation as VPP’s UET transport engine. The proposed changes to libuet focus on buffer loans for zero copy, worker-owned contexts that can run without shared locks in the packet path, and targeted performance optimizations. Keeping the protocol logic in the reference implementation makes it easier to bring frequent UET changes into VPP as they land upstream. The [circular PDS bitmap (#179)](https://github.com/ultraethernet/uet-ref-prov/pull/179) and [combined endpoint/CQ progress API (#180)](https://github.com/ultraethernet/uet-ref-prov/pull/180) have already merged.
+The goal is to use the UEC reference implementation as VPP’s UET transport engine. The proposed changes to libuet focus on buffer loans for zero copy, worker-owned contexts that can run without shared locks in the packet path, and targeted performance optimizations. Keeping the protocol logic in the reference implementation makes it easier to bring frequent UET changes into VPP as they land upstream.
 
 ### One endpoint across multiple workers
 
