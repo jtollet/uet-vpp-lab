@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="author" content="Jérôme Tollet">
+  <meta name="description" content="Start with two endpoints on one Linux host. Forward UET packets with VPP, expose a UET device to a virtual machine, or run the transport itself on VPP workers.">
+  <title>Three ways to run Ultra Ethernet Transport with VPP</title>
+  <style>
+:root {
+  color-scheme: light;
+  --ink: #172528;
+  --muted: #495a5a;
+  --paper: #fffefb;
+  --accent: #075f56;
+  --line: #cfdbd7;
+  --gutter: clamp(1rem, 5vw, 3.5rem);
+  --sans: system-ui, -apple-system, sans-serif;
+  --mono: ui-monospace, "SF Mono", Consolas, "Liberation Mono", monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1.125rem/1.67 Georgia, "Times New Roman", serif;
+}
+a {
+  color: var(--accent);
+  text-underline-offset: 0.18em;
+  overflow-wrap: anywhere;
+}
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.masthead {
+  background: #edf4f0;
+  border-top: 0.35rem solid var(--accent);
+  border-bottom: 1px solid var(--line);
+  padding: clamp(2.7rem, 7vw, 5.5rem) var(--gutter) 2.25rem;
+}
+.masthead-inner, main {
+  width: 100%;
+  max-width: 60rem;
+  margin-inline: auto;
+}
+.masthead-logos {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: clamp(1.15rem, 3.3vw, 2rem);
+  margin-bottom: clamp(1.35rem, 3vw, 2.15rem);
+}
+.masthead-logos img {
+  display: block;
+  width: clamp(4.5rem, 9vw, 6rem);
+  height: clamp(2.5rem, 5vw, 3.4rem);
+  object-fit: contain;
+}
+h1, h2 {
+  font-family: var(--sans);
+  line-height: 1.12;
+  text-wrap: balance;
+}
+h1 {
+  max-width: 22ch;
+  margin: 0;
+  font-size: clamp(2.2rem, 5.2vw, 4.35rem);
+  letter-spacing: -0.045em;
+}
+.subtitle {
+  color: #334846;
+  max-width: 58ch;
+  margin: 1.15rem 0 0;
+  font-size: clamp(1.15rem, 2.1vw, 1.42rem);
+  line-height: 1.5;
+}
+.byline {
+  margin: 1.5rem 0 0;
+  color: var(--muted);
+  font: 600 0.9rem/1.5 var(--sans);
+}
+.contents {
+  border-bottom: 1px solid var(--line);
+  background: #f7faf8;
+  padding: 0.65rem var(--gutter);
+}
+.contents ul {
+  max-width: 60rem;
+  margin: 0 auto;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.5rem;
+  list-style: none;
+  font: 600 0.85rem/1.4 var(--sans);
+}
+.contents a {
+  display: block;
+  padding-block: 0.48rem;
+}
+main {
+  max-width: calc(60rem + 2 * var(--gutter));
+  padding: 2.1rem var(--gutter) 4rem;
+}
+p { max-width: 74ch; margin: 0 0 1.15rem; }
+.article-section {
+  margin-top: 2.7rem;
+  padding-top: 1.8rem;
+  border-top: 1px solid var(--line);
+}
+h2 {
+  margin: 0 0 1.1rem;
+  font-size: clamp(1.5rem, 3vw, 2.2rem);
+  letter-spacing: -0.035em;
+  scroll-margin-top: 1.25rem;
+}
+.article-section > h3 {
+  margin: 1.6rem 0 0.75rem;
+  font: 700 clamp(1.13rem, 2vw, 1.35rem)/1.22 var(--sans);
+  letter-spacing: -0.02em;
+}
+.article-section > ul:not(.journey-key) {
+  max-width: 76ch;
+  padding-inline-start: 1.35rem;
+  margin: 0 0 1.15rem;
+}
+.article-section > ul:not(.journey-key) > li + li { margin-top: 0.55rem; }
+code { font-family: var(--mono); }
+:not(pre) > code {
+  padding: 0.08em 0.26em;
+  border-radius: 0.25em;
+  background: #edf3ef;
+  font-size: 0.82em;
+  overflow-wrap: anywhere;
+}
+pre {
+  margin: 0 0 1.35rem;
+  padding: clamp(0.8rem, 2.4vw, 1.25rem);
+  overflow: auto;
+  font: 0.85rem/1.6 var(--mono);
+  tab-size: 4;
+  border: 1px solid transparent;
+  border-radius: 0.55rem;
+}
+pre.commands { background: #16262c; color: #f2f7f6; }
+pre.output { background: #f1f4f1; color: #233d39; border-color: var(--line); }
+.journey-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.35rem;
+  margin: 0 0 1.2rem;
+  padding: 0;
+  list-style: none;
+  font: 0.85rem/1.4 var(--sans);
+  color: var(--muted);
+}
+.journey-key li { display: flex; align-items: center; gap: 0.45rem; }
+.key-swatch {
+  width: 1.1rem;
+  height: 0.85rem;
+  border: 1px solid #7f9b96;
+  border-radius: 0.2rem;
+  background: #ffffff;
+}
+.journey {
+  --step-gap: 1.4rem;
+  margin: 0 0 1.45rem;
+  padding: clamp(0.85rem, 2.5vw, 1.4rem);
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  background: #f5f9f6;
+  font: 0.875rem/1.4 var(--sans);
+}
+.journey-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(7rem, 0.43fr) minmax(0, 1fr);
+  align-items: end;
+  gap: 1.4rem;
+}
+.journey-label {
+  margin: 0 0 0.55rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 700;
+  letter-spacing: 0.035em;
+}
+.journey-steps {
+  display: flex;
+  flex-direction: column;
+  gap: var(--step-gap);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.journey-receiver .journey-steps { flex-direction: column-reverse; }
+.journey-step {
+  position: relative;
+  min-width: 0;
+  text-align: center;
+  border-radius: 0.5rem;
+}
+.journey-step + .journey-step::before {
+  content: "↓" / "";
+  position: absolute;
+  top: calc(-1 * var(--step-gap));
+  left: 50%;
+  transform: translateX(-50%);
+  color: #46766f;
+  font: 700 1rem/var(--step-gap) var(--sans);
+}
+.journey-receiver .journey-step + .journey-step::before {
+  content: "↑" / "";
+  top: auto;
+  bottom: calc(-1 * var(--step-gap));
+}
+.journey-process {
+  padding: 0.65rem;
+  border: 1px solid #86a29c;
+  background: #ffffff;
+}
+.journey-process h4 { margin: 0 0 0.5rem; font-size: 0.9rem; }
+.journey-component { padding: 0.28rem 0.2rem; }
+.journey-receiver .journey-components {
+  display: flex;
+  flex-direction: column-reverse;
+}
+.journey-terminal, .key-terminal {
+  background: #dbefe3;
+  color: #124734;
+  border: 1px solid #9bc5ad;
+  border-radius: 0.35rem;
+}
+.journey-interface, .key-interface {
+  border: 1px dashed #67898c;
+  background: #edf4f5;
+  color: #254d54;
+}
+.journey-interface { padding: 0.45rem; }
+.journey-step small, .journey-wire small {
+  display: block;
+  margin-top: 0.12rem;
+  font-size: 0.78rem;
+}
+.journey-wire {
+  position: relative;
+  margin-bottom: 0.45rem;
+  padding: 0.48rem;
+  border-radius: 0.45rem;
+  text-align: center;
+}
+.journey-wire::before, .journey-wire::after {
+  content: "→" / "";
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #46766f;
+  font-size: 1.13rem;
+  font-weight: 700;
+}
+.journey-wire::before { left: -1.3rem; }
+.journey-wire::after { right: -1.3rem; }
+.journey figcaption {
+  margin-top: 0.95rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+}
+.journey-control {
+  margin: 0.85rem 0 0;
+  padding: 0.5rem 0.75rem;
+  max-width: none;
+  border-left: 2px dashed #67898c;
+  color: #254d54;
+}
+@media screen and (max-width: 44rem) {
+  .journey-layout { grid-template-columns: minmax(0, 1fr); gap: var(--step-gap); }
+  .journey-receiver :is(.journey-steps, .journey-components) { flex-direction: column; }
+  .journey-receiver .journey-step + .journey-step::before {
+    content: "↓" / "";
+    top: calc(-1 * var(--step-gap));
+    bottom: auto;
+  }
+  .journey-wire { margin: 0; }
+  .journey-wire::before, .journey-wire::after {
+    content: "↓" / "";
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    line-height: var(--step-gap);
+  }
+  .journey-wire::before { top: calc(-1 * var(--step-gap)); }
+  .journey-wire::after { top: 100%; }
+  .journey-receiver .journey-label { margin-top: 0.2rem; }
+}
+.table-scroll {
+  margin-block: 0.5rem 1.35rem;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+}
+table {
+  width: 100%;
+  min-width: 36rem;
+  border-collapse: collapse;
+  font: 0.92rem/1.48 var(--sans);
+}
+th, td { padding: 0.8rem 1rem; text-align: left; vertical-align: top; }
+th { background: #e8f1ec; font-weight: 650; }
+td { border-top: 1px solid var(--line); }
+td:first-child { font-weight: 600; width: 21%; }
+@media (max-width: 37rem) {
+  body { font-size: 1.05rem; }
+  .contents ul { gap: 0 0.9rem; }
+  pre { font-size: 0.8rem; }
+  .article-section { margin-top: 2rem; padding-top: 1.5rem; }
+}
+@media print {
+  @page { size: A4; margin: 12mm; }
+  :root { --gutter: 0; }
+  body { background: white; font-size: 9.5pt; }
+  .masthead { background: transparent; padding: 0 0 1rem; }
+  .article-section { margin-top: 1.2rem; padding-top: 0.85rem; }
+  h1 { font-size: 26pt; }
+  h2 { break-after: avoid; }
+  main { padding-bottom: 0; }
+  .contents { display: none; }
+  pre { overflow: visible; font-size: 8pt; }
+  pre.commands, pre.output {
+    color: black;
+    background: transparent;
+    border-color: var(--line);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  pre.output, table, .journey { break-inside: avoid; }
+  .table-scroll { overflow: visible; }
+  table { min-width: 0; font-size: 8.5pt; }
+}
+</style>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="masthead-logos">
+        <img alt="FD.io" width="96" height="54" src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmLTgiPz4KPCEtLSBHZW5lcmF0b3I6IEFkb2JlIElsbHVzdHJhdG9yIDIzLjAuMywgU1ZHIEV4cG9ydCBQbHVnLUluIC4gU1ZHIFZlcnNpb246IDYuMDAgQnVpbGQgMCkgIC0tPgo8c3ZnIHZlcnNpb249IjEuMSIgaWQ9IkxheWVyXzEiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgeG1sbnM6eGxpbms9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkveGxpbmsiIHg9IjBweCIgeT0iMHB4IgoJIHZpZXdCb3g9IjAgMCAxMDAwIDU2OC4zMSIgc3R5bGU9ImVuYWJsZS1iYWNrZ3JvdW5kOm5ldyAwIDAgMTAwMCA1NjguMzE7IiB4bWw6c3BhY2U9InByZXNlcnZlIj4KPHN0eWxlIHR5cGU9InRleHQvY3NzIj4KCS5zdDB7ZmlsbDojMURDQUQzO30KCS5zdDF7ZmlsbDojMzZCMEM5O30KCS5zdDJ7ZmlsbDojMjMxRjIwO30KCS5zdDN7ZmlsbDojRkZGRkZGO30KCS5zdDR7ZmlsbDojOTE2NENDO30KCS5zdDV7Y2xpcC1wYXRoOnVybCgjU1ZHSURfMl8pO2ZpbGw6dXJsKCNTVkdJRF8zXyk7fQoJLnN0NntmaWxsOiMyMDE3NDc7fQoJLnN0N3tmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiMxMENGQzk7fQoJLnN0OHtjbGlwLXBhdGg6dXJsKCNTVkdJRF81Xyk7ZmlsbDojMjMxRjIwO30KCS5zdDl7ZmlsbC1ydWxlOmV2ZW5vZGQ7Y2xpcC1ydWxlOmV2ZW5vZGQ7ZmlsbDojMjMxRjIwO30KCS5zdDEwe2NsaXAtcGF0aDp1cmwoI1NWR0lEXzdfKTtmaWxsOiNGRkZGRkY7fQoJLnN0MTF7ZmlsbC1ydWxlOmV2ZW5vZGQ7Y2xpcC1ydWxlOmV2ZW5vZGQ7ZmlsbDojRkZGRkZGO30KCS5zdDEye2ZpbGw6IzhDQ0VBRjt9Cgkuc3QxM3tmaWxsOiMwMDg0NzY7fQoJLnN0MTR7ZmlsbDojMjVCQ0JEO30KCS5zdDE1e2ZpbGw6IzAwNEQ3MDt9Cgkuc3QxNntmaWxsOiMyMEJCQkI7fQoJLnN0MTd7ZmlsbDojMDI0RDcwO30KCS5zdDE4e2ZpbGwtcnVsZTpldmVub2RkO2NsaXAtcnVsZTpldmVub2RkO2ZpbGw6I0Y1OEIxRjt9Cgkuc3QxOXtmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiMxODMzNUI7fQoJLnN0MjB7Y2xpcC1wYXRoOnVybCgjU1ZHSURfOV8pO30KCS5zdDIxe2NsaXAtcGF0aDp1cmwoI1NWR0lEXzExXyk7fQoJLnN0MjJ7ZmlsbDojMTgzMzVCO30KCS5zdDIze2ZpbGw6I0Y1OEIxRjt9Cgkuc3QyNHtjbGlwLXBhdGg6dXJsKCNTVkdJRF8xNV8pO30KCS5zdDI1e2NsaXAtcGF0aDp1cmwoI1NWR0lEXzE3Xyk7fQoJLnN0MjZ7Y2xpcC1wYXRoOnVybCgjU1ZHSURfMjFfKTt9Cgkuc3QyN3tjbGlwLXBhdGg6dXJsKCNTVkdJRF8yM18pO30KCS5zdDI4e2NsaXAtcGF0aDp1cmwoI1NWR0lEXzI3Xyk7fQoJLnN0Mjl7Y2xpcC1wYXRoOnVybCgjU1ZHSURfMjlfKTt9Cgkuc3QzMHtjbGlwLXBhdGg6dXJsKCNTVkdJRF8zM18pO30KCS5zdDMxe2NsaXAtcGF0aDp1cmwoI1NWR0lEXzM1Xyk7fQoJLnN0MzJ7Y2xpcC1wYXRoOnVybCgjU1ZHSURfMzlfKTt9Cgkuc3QzM3tjbGlwLXBhdGg6dXJsKCNTVkdJRF80MV8pO30KCS5zdDM0e2ZpbGw6IzQxNkJBOTt9Cgkuc3QzNXtmaWxsOiM3M0MzRDU7fQoJLnN0MzZ7b3BhY2l0eTowLjg7fQoJLnN0Mzd7ZmlsbDojM0EzQTNBO30KCS5zdDM4e2ZpbGw6dXJsKCNTVkdJRF80NF8pO30KCS5zdDM5e2ZpbGw6bm9uZTtzdHJva2U6IzAwMDAwMDtzdHJva2Utd2lkdGg6Ni4zMzg0O30KCS5zdDQwe2ZpbGw6bm9uZTtzdHJva2U6IzAwMDAwMDtzdHJva2Utd2lkdGg6My4xNjkyO30KCS5zdDQxe2ZpbGw6IzQ4NDk0Qjt9Cgkuc3Q0MntmaWxsOiNDMTk4NkM7fQoJLnN0NDN7ZmlsbDp1cmwoI1NWR0lEXzYzXyk7fQoJLnN0NDR7ZmlsbDp1cmwoI1NWR0lEXzY0Xyk7fQoJLnN0NDV7ZmlsbDp1cmwoI1NWR0lEXzY1Xyk7fQoJLnN0NDZ7ZmlsbDp1cmwoI1NWR0lEXzY2Xyk7fQoJLnN0NDd7ZmlsbDp1cmwoI1NWR0lEXzY3Xyk7fQoJLnN0NDh7ZmlsbDojNEQ0RTRFO30KCS5zdDQ5e2ZpbGw6IzI3QjM3Mzt9Cgkuc3Q1MHtmaWxsOiM1REM0Q0Q7fQoJLnN0NTF7ZmlsbDojMUU4NzU2O30KCS5zdDUye2ZpbGw6IzNEMTE1Mjt9Cgkuc3Q1M3tmaWxsOiM5MjJDNDg7fQoJLnN0NTR7ZmlsbC1ydWxlOmV2ZW5vZGQ7Y2xpcC1ydWxlOmV2ZW5vZGQ7ZmlsbDojOTIyQzQ4O30KCS5zdDU1e2ZpbGw6IzQwNDA0MTt9Cgkuc3Q1NntmaWxsOiNFQzFDMjQ7fQoJLnN0NTd7ZmlsbDojMzczQTM2O30KCS5zdDU4e2ZpbGw6IzgwODE4NDt9Cgkuc3Q1OXtmaWxsOiMyNjIyNjE7fQoJLnN0NjB7ZmlsbDojNkZDQkRDO30KCS5zdDYxe2ZpbGw6IzJGMzQzNjt9Cgkuc3Q2MntmaWxsOiM1Rjk3RDA7fQoJLnN0NjN7ZmlsbDojMTMyNDI4O30KCS5zdDY0e2ZpbGw6Izg1QzA0MTt9Cgkuc3Q2NXtmaWxsOiM2Nzc3ODQ7fQoJLnN0NjZ7ZmlsbDp1cmwoI1NWR0lEXzY4Xyk7fQoJLnN0Njd7b3BhY2l0eTowLjI7Y2xpcC1wYXRoOnVybCgjU1ZHSURfNzBfKTt9Cgkuc3Q2OHtmaWxsOiNGRkZFRkE7fQoJLnN0Njl7b3BhY2l0eTowLjE7fQoJLnN0NzB7ZmlsbDp1cmwoI1NWR0lEXzcxXyk7fQoJLnN0NzF7b3BhY2l0eTowLjM7fQoJLnN0NzJ7b3BhY2l0eTowLjA4O30KCS5zdDcze29wYWNpdHk6MC4xO2ZpbGw6dXJsKCNXb3JkbWFya18xXyk7fQoJLnN0NzR7ZmlsbDp1cmwoI1NWR0lEXzEwNF8pO30KCS5zdDc1e29wYWNpdHk6MC42O2ZpbGw6dXJsKCNTVkdJRF8xMDdfKTt9Cgkuc3Q3NntvcGFjaXR5OjAuNDt9Cgkuc3Q3N3tmaWxsOnVybCgjU1ZHSURfMTEwXyk7fQoJLnN0Nzh7b3BhY2l0eTowLjY7ZmlsbDp1cmwoI1NWR0lEXzExM18pO30KCS5zdDc5e2ZpbGw6dXJsKCNTVkdJRF8xMTZfKTt9Cgkuc3Q4MHtvcGFjaXR5OjAuNjtmaWxsOnVybCgjU1ZHSURfMTE5Xyk7fQoJLnN0ODF7ZmlsbDp1cmwoI1NWR0lEXzEyMl8pO30KCS5zdDgye29wYWNpdHk6MC42O2ZpbGw6dXJsKCNTVkdJRF8xMjVfKTt9Cgkuc3Q4M3tmaWxsOnVybCgjU1ZHSURfMTI4Xyk7fQoJLnN0ODR7b3BhY2l0eTowLjY7ZmlsbDp1cmwoI1NWR0lEXzEzMV8pO30KCS5zdDg1e2ZpbGw6IzIyMUYxRjt9Cgkuc3Q4NntmaWxsOm5vbmU7fQoJLnN0ODd7ZmlsbDojMDA0MTZCO30KCS5zdDg4e29wYWNpdHk6MC44O2ZpbGw6dXJsKCNYTUxJRF8zMjNfKTt9Cgkuc3Q4OXtmaWxsOiM0MTk3Q0I7fQoJLnN0OTB7ZmlsbDojMDAzRTUyO30KCS5zdDkxe2ZpbGw6IzNGOTZCNDt9Cgkuc3Q5MntmaWxsOiNCOURCRTU7fQoJLnN0OTN7b3BhY2l0eTowLjM7ZmlsbDojMjMxRjIwO30KCS5zdDk0e29wYWNpdHk6MC4zO2ZpbGw6I0ZGRkZGRjt9Cgkuc3Q5NXtmaWxsOiMwNTAwMTM7fQoJLnN0OTZ7ZmlsbDojRTg3MjAwO30KCS5zdDk3e2ZpbGw6I0ZDQjgxMzt9Cgkuc3Q5OHtmaWxsOiMzRDM5MzU7fQoJLnN0OTl7ZmlsbDojRkZCNjAwO30KCS5zdDEwMHtmaWxsOiNGQ0I4MTQ7fQoJLnN0MTAxe2ZpbGw6I0Y0ODEyMDt9Cgkuc3QxMDJ7ZmlsbDojRUY0RTI1O30KCS5zdDEwM3tmaWxsOiNFRDMwMjQ7fQoJLnN0MTA0e2ZpbGw6I0UwNTkyQTt9Cgkuc3QxMDV7ZmlsbDojMDBBREJCO30KCS5zdDEwNntmaWxsOiMwMDgyOUI7fQoJLnN0MTA3e2ZpbGw6IzkzRDUwMDt9Cgkuc3QxMDh7ZmlsbDojNEQ1QTMxO30KCS5zdDEwOXtmaWxsOiM2QkE0M0E7fQoJLnN0MTEwe2ZpbGw6IzQyNDE0Mzt9Cgkuc3QxMTF7ZmlsbC1ydWxlOmV2ZW5vZGQ7Y2xpcC1ydWxlOmV2ZW5vZGQ7ZmlsbDojQzdFNkI0O30KCS5zdDExMntmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiM1QTk4OTE7fQoJLnN0MTEze2ZpbGwtcnVsZTpldmVub2RkO2NsaXAtcnVsZTpldmVub2RkO2ZpbGw6IzEyNzg3MDt9Cgkuc3QxMTR7ZmlsbC1ydWxlOmV2ZW5vZGQ7Y2xpcC1ydWxlOmV2ZW5vZGQ7ZmlsbDojNUNDRkQ1O30KCS5zdDExNXtmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiNBQ0Q1Q0Q7fQoJLnN0MTE2e2ZpbGwtcnVsZTpldmVub2RkO2NsaXAtcnVsZTpldmVub2RkO2ZpbGw6I0I1RUNDOTt9Cgkuc3QxMTd7ZmlsbC1ydWxlOmV2ZW5vZGQ7Y2xpcC1ydWxlOmV2ZW5vZGQ7ZmlsbDojQTFENjgzO30KCS5zdDExOHtmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiNERUYwRDM7fQoJLnN0MTE5e2ZpbGwtcnVsZTpldmVub2RkO2NsaXAtcnVsZTpldmVub2RkO2ZpbGw6IzkxQjlCNDt9Cgkuc3QxMjB7ZmlsbC1ydWxlOmV2ZW5vZGQ7Y2xpcC1ydWxlOmV2ZW5vZGQ7ZmlsbDojMDA2ODYwO30KCS5zdDEyMXtmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiMwMEFEQkI7fQoJLnN0MTIye2ZpbGwtcnVsZTpldmVub2RkO2NsaXAtcnVsZTpldmVub2RkO2ZpbGw6I0I0RTdFOTt9Cgkuc3QxMjN7ZmlsbC1ydWxlOmV2ZW5vZGQ7Y2xpcC1ydWxlOmV2ZW5vZGQ7ZmlsbDojMDA3NTY1O30KCS5zdDEyNHtmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiMwMENFN0M7fQoJLnN0MTI1e2ZpbGwtcnVsZTpldmVub2RkO2NsaXAtcnVsZTpldmVub2RkO2ZpbGw6IzVGRDg5Njt9Cgkuc3QxMjZ7ZmlsbDojMDA3REE1O30KCS5zdDEyN3tmaWxsOiMzMTMwMzI7fQoJLnN0MTI4e2ZpbGw6IzI0MjcyQTt9Cgkuc3QxMjl7ZmlsbDojMDBBRkFBO30KCS5zdDEzMHtmaWxsOiM2NkM5QkE7fQoJLnN0MTMxe2ZpbGw6IzAwNjlBNzt9Cgkuc3QxMzJ7ZmlsbDojMDAyRjg3O30KCS5zdDEzM3tmaWxsOiM4QkM1M0Y7fQoJLnN0MTM0e2ZpbGw6IzFBMUExQTt9Cgkuc3QxMzV7ZmlsbDojMDA5NUQ2O30KCS5zdDEzNntmaWxsOiMwMDNGNUY7fQoJLnN0MTM3e2ZpbGw6IzJEMzE3Qzt9Cgkuc3QxMzh7ZmlsbDojNDFCRkJGO30KCS5zdDEzOXtmaWxsOiMyOTNDOTc7fQoJLnN0MTQwe2ZpbGw6IzUyQzJCRDt9Cgkuc3QxNDF7ZmlsbDp1cmwoI1NWR0lEXzEzNF8pO30KCS5zdDE0MntmaWxsOnVybCgjU1ZHSURfMTM1Xyk7fQoJLnN0MTQze2ZpbGw6dXJsKCNTVkdJRF8xMzZfKTt9Cgkuc3QxNDR7ZmlsbDojMERCRUVBO30KCS5zdDE0NXtmaWxsOiMwOTdFQzI7fQoJLnN0MTQ2e2ZpbGw6IzEzM0M2Mzt9Cgkuc3QxNDd7ZmlsbDojM0I5MUNGO30KCS5zdDE0OHtmaWxsOiNDOERFRTg7fQoJLnN0MTQ5e2ZpbGw6IzYyOUJCQTt9Cgkuc3QxNTB7ZmlsbDojRjhCRTE5O30KCS5zdDE1MXtmaWxsOnVybCgjU1ZHSURfMTM3Xyk7fQoJLnN0MTUye2ZpbGw6dXJsKCNTVkdJRF8xMzhfKTt9Cgkuc3QxNTN7ZmlsbDp1cmwoI1NWR0lEXzEzOV8pO30KCS5zdDE1NHtmaWxsOiMwMDIzM0I7fQoJLnN0MTU1e2ZpbGw6dXJsKCNTVkdJRF8xNDBfKTt9Cgkuc3QxNTZ7ZmlsbDp1cmwoI1NWR0lEXzE0MV8pO30KCS5zdDE1N3tmaWxsOnVybCgjU1ZHSURfMTQyXyk7fQoJLnN0MTU4e2ZpbGw6dXJsKCNTVkdJRF8xNDNfKTt9Cgkuc3QxNTl7ZmlsbDp1cmwoI1NWR0lEXzE0NF8pO30KCS5zdDE2MHtmaWxsOnVybCgjU1ZHSURfMTQ1Xyk7fQoJLnN0MTYxe2ZpbGw6dXJsKCNTVkdJRF8xNDZfKTt9Cgkuc3QxNjJ7ZmlsbDp1cmwoI1NWR0lEXzE0N18pO30KCS5zdDE2M3tmaWxsOnVybCgjU1ZHSURfMTQ4Xyk7fQoJLnN0MTY0e2ZpbGw6dXJsKCNTVkdJRF8xNDlfKTt9Cgkuc3QxNjV7ZmlsbDp1cmwoI1NWR0lEXzE1MF8pO30KCS5zdDE2NntmaWxsOnVybCgjU1ZHSURfMTUxXyk7fQoJLnN0MTY3e2ZpbGw6dXJsKCNTVkdJRF8xNTJfKTt9Cgkuc3QxNjh7ZmlsbDp1cmwoI1NWR0lEXzE1M18pO30KCS5zdDE2OXtmaWxsOnVybCgjU1ZHSURfMTU0Xyk7fQoJLnN0MTcwe2ZpbGw6dXJsKCNTVkdJRF8xNTVfKTt9Cgkuc3QxNzF7ZmlsbDp1cmwoI1NWR0lEXzE1Nl8pO30KCS5zdDE3MntmaWxsOnVybCgjU1ZHSURfMTU3Xyk7fQoJLnN0MTcze2ZpbGw6dXJsKCNTVkdJRF8xNThfKTt9Cgkuc3QxNzR7ZmlsbDp1cmwoI1NWR0lEXzE1OV8pO30KCS5zdDE3NXtmaWxsOnVybCgjU1ZHSURfMTYwXyk7fQoJLnN0MTc2e2ZpbGw6dXJsKCNTVkdJRF8xNjFfKTt9Cgkuc3QxNzd7ZmlsbDp1cmwoI1NWR0lEXzE2Ml8pO30KCS5zdDE3OHtmaWxsOnVybCgjU1ZHSURfMTYzXyk7fQoJLnN0MTc5e2ZpbGw6dXJsKCNTVkdJRF8xNjRfKTt9Cgkuc3QxODB7ZmlsbDp1cmwoI1NWR0lEXzE2NV8pO30KCS5zdDE4MXtmaWxsOnVybCgjU1ZHSURfMTY2Xyk7fQoJLnN0MTgye2ZpbGw6dXJsKCNTVkdJRF8xNjdfKTt9Cgkuc3QxODN7ZmlsbDp1cmwoI1NWR0lEXzE2OF8pO30KCS5zdDE4NHtmaWxsOnVybCgjU1ZHSURfMTY5Xyk7fQoJLnN0MTg1e2ZpbGw6dXJsKCNTVkdJRF8xNzBfKTt9Cgkuc3QxODZ7ZmlsbDp1cmwoI1NWR0lEXzE3MV8pO30KCS5zdDE4N3tmaWxsOnVybCgjU1ZHSURfMTcyXyk7fQoJLnN0MTg4e2ZpbGw6dXJsKCNTVkdJRF8xNzNfKTt9Cgkuc3QxODl7ZmlsbDp1cmwoI1NWR0lEXzE3NF8pO30KCS5zdDE5MHtmaWxsOnVybCgjU1ZHSURfMTc1Xyk7fQoJLnN0MTkxe2ZpbGw6dXJsKCNTVkdJRF8xNzZfKTt9Cgkuc3QxOTJ7ZmlsbDp1cmwoI1NWR0lEXzE3N18pO30KCS5zdDE5M3tmaWxsOnVybCgjU1ZHSURfMTc4Xyk7fQoJLnN0MTk0e2ZpbGw6I0MzMTIzMDt9Cgkuc3QxOTV7ZmlsbDojODA3RjgyO30KCS5zdDE5NntmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiNDMzEyMzA7fQoJLnN0MTk3e2ZpbGwtcnVsZTpldmVub2RkO2NsaXAtcnVsZTpldmVub2RkO2ZpbGw6IzgwN0Y4Mjt9Cgkuc3QxOTh7ZmlsbDojMkQyRDJEO30KCS5zdDE5OXtkaXNwbGF5Om5vbmU7ZmlsbDojMkQyRDJEO30KCS5zdDIwMHtmaWxsOiNEMTFGM0M7fQoJLnN0MjAxe2ZpbGw6I0U0MkM0QztzdHJva2U6I0U0MkM0QztzdHJva2Utd2lkdGg6MS4wNTAzO3N0cm9rZS1taXRlcmxpbWl0OjEwO30KCS5zdDIwMntkaXNwbGF5Om5vbmU7ZmlsbDojMjMxRjIwO30KCS5zdDIwM3tkaXNwbGF5Om5vbmU7ZmlsbDojRkZGRkZGO30KCS5zdDIwNHtmaWxsOiNGRjdGMzA7fQoJLnN0MjA1e29wYWNpdHk6MC4zO2ZpbGw6I0ZGN0YzMDt9Cgkuc3QyMDZ7b3BhY2l0eTowLjY7ZmlsbDojRkY3RjMwO30KCS5zdDIwN3tvcGFjaXR5OjAuNztmaWxsOiNGRjdGMzA7fQoJLnN0MjA4e2ZpbGw6IzIyMUMzNTt9Cgkuc3QyMDl7ZmlsbDojMUI5OEQ1O30KCS5zdDIxMHtmaWxsOiMxNzM5NjM7fQoJLnN0MjExe2ZpbGw6IzAwOUFERTt9Cgkuc3QyMTJ7ZmlsbDojMDAzNzY0O30KCS5zdDIxM3tmaWxsOiMyQTdERTE7fQoJLnN0MjE0e29wYWNpdHk6MC40O2NsaXAtcGF0aDp1cmwoI1hNTElEXzMyNF8pO2ZpbGw6IzIyMUYxRjt9Cgkuc3QyMTV7ZmlsbDojMDAyQTNBO30KCS5zdDIxNntmaWxsOiMwMDMzQTE7fQoJLnN0MjE3e2ZpbGw6dXJsKCNTVkdJRF8xNzlfKTt9Cgkuc3QyMTh7ZmlsbDp1cmwoI1NWR0lEXzE4MF8pO30KCS5zdDIxOXtmaWxsOnVybCgjU1ZHSURfMTgxXyk7fQoJLnN0MjIwe2ZpbGw6dXJsKCNTVkdJRF8xODJfKTt9Cgkuc3QyMjF7ZmlsbDojMDA3RUM0O30KCS5zdDIyMntmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOnVybCgjU1ZHSURfMTgzXyk7fQoJLnN0MjIze2ZpbGwtcnVsZTpldmVub2RkO2NsaXAtcnVsZTpldmVub2RkO2ZpbGw6I0U2RTdFODt9Cgkuc3QyMjR7ZmlsbDojMDA5MzQ1O30KCS5zdDIyNXtmaWxsOiNCQkJDQjg7fQoJLnN0MjI2e2ZpbGw6IzcyQzBFQjt9Cgkuc3QyMjd7ZmlsbDojOTM5NTk4O30KCS5zdDIyOHtmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiMyQ0I4RUI7fQoJLnN0MjI5e2ZpbGw6IzJDQjhFQjt9Cgkuc3QyMzB7ZmlsbDojODFCODNBO30KCS5zdDIzMXtmaWxsLXJ1bGU6ZXZlbm9kZDtjbGlwLXJ1bGU6ZXZlbm9kZDtmaWxsOiM4MUI4M0E7fQoJLnN0MjMye2VuYWJsZS1iYWNrZ3JvdW5kOm5ldyAgICA7fQoJLnN0MjMze2ZpbGw6I0ZGNkYzRTt9Cgkuc3QyMzR7ZmlsbDojMTIxNDNEO30KCS5zdDIzNXtmaWxsOnVybCgjU1ZHSURfMTg0Xyk7fQoJLnN0MjM2e2ZpbGw6dXJsKCNTVkdJRF8xODVfKTt9Cgkuc3QyMzd7ZmlsbDp1cmwoI1NWR0lEXzE4Nl8pO30KCS5zdDIzOHtmaWxsOnVybCgjU1ZHSURfMTg3Xyk7fQoJLnN0MjM5e2ZpbGw6dXJsKCNTVkdJRF8xODhfKTt9Cgkuc3QyNDB7ZmlsbDp1cmwoI1NWR0lEXzE4OV8pO30KCS5zdDI0MXtmaWxsOnVybCgjU1ZHSURfMTkwXyk7fQoJLnN0MjQye2ZpbGw6dXJsKCNTVkdJRF8xOTFfKTt9Cgkuc3QyNDN7ZmlsbDp1cmwoI1NWR0lEXzE5Ml8pO30KCS5zdDI0NHtmaWxsOiM3QzUxQTA7fQoJLnN0MjQ1e2ZpbGw6IzlGNjZBOTt9Cgkuc3QyNDZ7ZmlsbDojOUY4MEI5O30KCS5zdDI0N3tmaWxsOnVybCgjU1ZHSURfMTkzXyk7fQoJLnN0MjQ4e2ZpbGw6dXJsKCNTVkdJRF8xOTRfKTt9Cgkuc3QyNDl7ZmlsbDp1cmwoI1NWR0lEXzE5NV8pO30KCS5zdDI1MHtmaWxsOnVybCgjU1ZHSURfMTk2Xyk7fQoJLnN0MjUxe2ZpbGw6IzJEMzEzNjt9Cgkuc3QyNTJ7ZmlsbDojNzY3NzdBO30KCS5zdDI1M3tmaWxsOiNBN0E4QTk7fQoJLnN0MjU0e2ZpbGw6IzAwODJDQTt9Cgkuc3QyNTV7ZmlsbDojRkZCMjU5O30KCS5zdDI1NntmaWxsOiMzODVDQUQ7fQoJLnN0MjU3e2ZpbGw6IzdCQTBDNDt9Cgkuc3QyNTh7ZmlsbDojRUJBOTAwO30KCS5zdDI1OXtmaWxsOiM5Mjk0OTc7fQoJLnN0MjYwe29wYWNpdHk6MC43O2ZpbGw6I0ZGRkZGRjt9Cgkuc3QyNjF7ZmlsbDojMDE2QkFGO30KCS5zdDI2MntmaWxsOiMzNDM0MzI7fQoJLnN0MjYze2ZpbGw6IzZENkU3MDt9Cgkuc3QyNjR7ZmlsbDojRjRCMDFCO30KCS5zdDI2NXtmaWxsOiMyOTMyNzE7fQoJLnN0MjY2e2ZpbGw6I0ExRDMzQzt9Cgkuc3QyNjd7ZmlsbDojMjEyMzIyO30KCS5zdDI2OHtmaWxsOiMwMDQ3QkE7fQoJLnN0MjY5e2ZpbGw6Izk2OUNERTt9Cgkuc3QyNzB7ZmlsbDojMDQ3QkMxO30KCS5zdDI3MXtmaWxsOnVybCgjU1ZHSURfMTk3Xyk7fQoJLnN0Mjcye2ZpbGw6dXJsKCNTVkdJRF8xOThfKTt9Cgkuc3QyNzN7ZmlsbDp1cmwoI1NWR0lEXzE5OV8pO30KCS5zdDI3NHtmaWxsOnVybCgjU1ZHSURfMjAwXyk7fQoJLnN0Mjc1e2ZpbGw6dXJsKCNTVkdJRF8yMDFfKTt9Cgkuc3QyNzZ7ZmlsbDp1cmwoI1NWR0lEXzIwMl8pO30KCS5zdDI3N3tmaWxsOnVybCgjU1ZHSURfMjAzXyk7fQoJLnN0Mjc4e2ZpbGw6IzEzNTE3Qzt9Cgkuc3QyNzl7ZmlsbDojMDA3N0E2O30KCS5zdDI4MHtmaWxsOm5vbmU7c3Ryb2tlOiMyMzFGMjA7c3Ryb2tlLXdpZHRoOjUuOTAzNjtzdHJva2UtbWl0ZXJsaW1pdDoxMDt9Cgkuc3QyODF7ZmlsbDojMDBBOTRGO30KCS5zdDI4MntmaWxsOm5vbmU7c3Ryb2tlOiMyMzFGMjA7c3Ryb2tlLXdpZHRoOjMuMjE3MjtzdHJva2UtbWl0ZXJsaW1pdDoxMDt9Cgkuc3QyODN7ZmlsbDojNTk1OTVDO30KCS5zdDI4NHtvcGFjaXR5OjAuMzQ5O2ZpbGw6I0Y5QUUxOTt9Cgkuc3QyODV7b3BhY2l0eTowLjM0OTtmaWxsOiNFOTlGMjI7fQoJLnN0Mjg2e29wYWNpdHk6MC4zNDk7ZmlsbDojRTQ3RDI1O30KCS5zdDI4N3tmaWxsOiNGOUFFMTk7fQoJLnN0Mjg4e2ZpbGw6I0U5OUYyMjt9Cgkuc3QyODl7ZmlsbDojRjA5QjIwO30KCS5zdDI5MHtmaWxsOiNFNDdEMjU7fQoJLnN0Mjkxe2ZpbGw6I0U4OTIyMzt9Cgkuc3QyOTJ7b3BhY2l0eTowLjY1MTtmaWxsOiNGOUFFMTk7fQoJLnN0Mjkze2ZpbGw6I0U2ODgyNTt9Cgkuc3QyOTR7b3BhY2l0eTowLjY1MTtmaWxsOiNFOTlGMjI7fQoJLnN0Mjk1e2ZpbGw6I0VCOEQyMzt9Cgkuc3QyOTZ7b3BhY2l0eTowLjc3MjU7ZmlsbDojRUY5QjIxO30KCS5zdDI5N3tvcGFjaXR5OjAuNjUxO2ZpbGw6I0U0N0QyNTt9Cgkuc3QyOTh7b3BhY2l0eTowLjc3MjU7ZmlsbDojRUE5NjIyO30KCS5zdDI5OXtmaWxsOnVybCgjU1ZHSURfMjA0Xyk7fQoJLnN0MzAwe2ZpbGw6IzU1NTc1Qjt9Cgkuc3QzMDF7ZmlsbDojRUU0MjRFO30KCS5zdDMwMntmaWxsOiMzNDQyNEI7fQo8L3N0eWxlPgo8Zz4KCTxnPgoJCTxwYXRoIGNsYXNzPSJzdDU1IiBkPSJNNzcyLjg4LDUyNmM5Ljk1LDAsMTUuNyw1LjUzLDE1LjcsMTUuNDhjMCwxMC4xNy01Ljc1LDE1LjQ4LTE1LjcsMTUuNDhjLTkuOTUsMC0xNS40OC01LjMxLTE1LjQ4LTE1LjQ4CgkJCUM3NTcuNCw1MzEuNTMsNzYyLjkzLDUyNiw3NzIuODgsNTI2eiIvPgoJCTxwYXRoIGNsYXNzPSJzdDU1IiBkPSJNODMyLjk0LDM5My4zNWM4LjE4LDAsMTMuNzEsMy4zMiwxMy43MSwxMi4zOGMwLDkuMjktNS41MywxMi42LTEzLjcxLDEyLjZjLTguNCwwLTE0LjE1LTMuMzItMTQuMTUtMTIuNgoJCQlDODE4Ljc5LDM5Ni42Nyw4MjQuNTQsMzkzLjM1LDgzMi45NCwzOTMuMzV6IE04MjEuMjIsNDM4LjY3aDIyLjk5VjU1NC4zaC0yMi45OVY0MzguNjd6Ii8+CgkJPHBhdGggY2xhc3M9InN0NTUiIGQ9Ik05MzQuNTYsNDM1LjU4YzM2LjI1LDAsNjEuOSwyNi4wOSw2MS45LDYxLjI0YzAsMzQuNzEtMjUuNjUsNjAuNTgtNjEuOSw2MC41OAoJCQljLTM1LjgyLDAtNjEuNjktMjUuODctNjEuNjktNjAuNThDODcyLjg4LDQ2MS42Nyw4OTguNzUsNDM1LjU4LDkzNC41Niw0MzUuNTh6IE05MzQuNTYsNTM2LjE4YzIzLjY2LDAsMzkuNzktMTcuMDMsMzkuNzktMzkuMzYKCQkJYzAtMjIuNzctMTYuMTQtNDAuMDItMzkuNzktNDAuMDJjLTIzLjQ0LDAtMzkuMzYsMTcuMjUtMzkuMzYsNDAuMDJDODk1LjIxLDUxOS4xNSw5MTEuMTMsNTM2LjE4LDkzNC41Niw1MzYuMTh6Ii8+Cgk8L2c+Cgk8Zz4KCQk8cGF0aCBjbGFzcz0ic3Q1NiIgZD0iTTcyNC4xNSwyNDUuMzZjLTAuOTctOC40LTE3LjI0LTE2LjIzLTE3LjI0LTE2LjIzYy02LjgxLTQuNzEtOC4wMy0xNi4yMy03LjE2LTIwLjYKCQkJYzAuODctNC4zNiwxNS4wMS0zNi42NiwxNS4wMS0zNi42NmMxMS41Mi0xMS4zNSwzMS42LTM1LjQ0LDMzLjg3LTQ4Ljg4YzEuMDctNi4zMS0zLjE0LTM4LjkzLDUuNDEtNDkuNzUKCQkJYzUuNjMtNy4xMiwyMi4zNS0xNS4zNiwyNS44NC0xOC4xNmMzLjQ5LTIuNzksNi4yOC0xMSw0LjcxLTE0Ljg0Yy0xLjU3LTMuODQtMjcuNDEtNC4wMi0yNy40MS00LjAycy0yLjE2LTEwLjc5LTE3LjYyLTExLjgKCQkJYy02LjA1LTAuMi0xMC4xOCwxLjMtMTAuMTgsMS4zYzEuNzgtMC44OSw0LjY5LTIuMTgsNi43OC0zLjFjLTAuNTQtMy41Ni0xLjg5LTExLjQ1LTMuMjQtMTEuNzJjLTEuNDMtMC4yOS00LjczLDUuMjgtNi4yNyw3LjIxCgkJCWwwLjI4LDMuNDJsLTEuMTEtMi44NWwtMS42My00LjJsLTAuMDItMC4wNmgwYy0wLjY0LTEuNzQtMS4zNi0zLjM3LTIuMDgtMy41M2MtMS41Ny0wLjM0LTM4LjA2LDUwLjgxLTQyLjYsNTcuNDQKCQkJYy00LjU0LDYuNjMtOS4yNSwxNy44MS0zMy44NywyNS40OWMtMTcuMzcsNS40Mi01My40Myw2LjMyLTgxLjEzLDE1LjE2bDAsMGMtMTQuMjUsMS40My01My4yOSwzMy43OS04My4xNSwzMi42MgoJCQljLTIwLjA1LTAuNzgtMzUuNjEtNi4yOC0zOS41Ny0xNS4yNWMwLDAsNC4xOSw0MS4zMiwyNS42LDQzLjY0YzAsMCwxMy41LDIuMzMsMjYuNTMtOS4zMWMwLDAtMy43Miw3LjM2LTguMzgsOS41CgkJCWMwLDAsMTguMDctNC42MiwyOS4wNi0xMi45NGMzLjM3LTcuMDYsOS4yMi0xNy40LDE3LjQ2LTI1LjE3YzAuNTMtMC41MiwwLjg2LTAuOCwwLjg2LTAuOGMtMC4yOSwwLjI2LTAuNTcsMC41My0wLjg2LDAuOAoJCQljLTIuNjUsMi42LTEwLjY4LDExLjQ4LTExLjg2LDI0LjczYy0wLjI0LDIuNjQtMC4yMSw1LjQ0LDAuMiw4LjQxYzAsOC45LDkuNjYsMjAuNzgsOS42NiwyNi4xOWMwLDcuMTYtMTYuNzYsMjAuMjUtMTcuODEsMjMuNzQKCQkJYy0wLjU4LDEuOTUtMi4zNSwxNi45MSwwLjY5LDI5Ljc3aC01OS4wOWMtNTYuOCwwLTc4LjY4LDU2LjgtNzguNjgsNTYuOGwtMjQuNCw2OGgtMTAuNTJjLTguMjUsMC0xNC45NCw2LjY5LTE0Ljk0LDE0Ljk0CgkJCWMwLDguMTksNi41OSwxNC44MSwxNC43NSwxNC45MmwtMC4wMSwwLjAyaDAuMmg1LjkyYzguMjUsMCwxNC45NCw2LjY5LDE0Ljk0LDE0Ljk0YzAsOC4yNS02LjY5LDE0Ljk0LTE0Ljk0LDE0Ljk0SDE5Ny4wMQoJCQljLTguMjUsMC0xNC45NCw2LjY5LTE0Ljk0LDE0Ljk0YzAsOC4yNSw2LjY5LDE0Ljk0LDE0Ljk0LDE0Ljk0aDE1NC4xNWM4LjI1LDAsMTQuOTQsNi42OSwxNC45NCwxNC45NAoJCQljMCw4LjI1LTYuNjksMTQuOTQtMTQuOTQsMTQuOTRoLTMyLjM5SDE0Ni40OGgtMzIuMzljLTguMjUsMC0xNC45NCw2LjY5LTE0Ljk0LDE0Ljk0YzAsOC4yNSw2LjY5LDE0Ljk0LDE0Ljk0LDE0Ljk0aDE4My4wOAoJCQlsLTEzLjcxLDM4LjIxaDExMy42bDM1LjY3LTk5LjRoMS43MmM3OS44MywwLDEwOS45MS04NS4yLDEwOS45MS04NS4yaC04MS4wNWwxNS4yOS00Mi42bDg4Ljg3LDBjNTYuOCwwLDgzLjcxLTg1LjIsODMuNzEtODUuMgoJCQlINTM5Ljk5Yy0yLjQ4LTQuNzItNS4wMy05LjQzLTUuMDMtMTMuMDFjMC0xOC41LDQ5LjkzLTMwLjU1LDQ4LjM2LTYwLjRjLTQuMDgtMTYuODUsMi41MS0yNS45MiwyLjUxLTI1LjkyCgkJCWMtNC4yLDkuMzUsMC4wMSwxOS43OSwyLjExLDI0YzAuMDMsMCwwLjA2LDAsMC4xLDBjMTMuOTcsMCw0MS45LDE1LjM2LDU5LjE4LDE1LjM2YzExLjQzLDAsMjAuNDEtMi4zNywyNS4xOS0zLjk3CgkJCWMwLjY5LTMuOTYsMC44Mi0xNC4yOS0xNC4zNi0yMC45NmMwLDAsMTguMzcsMC4xNiwxOC4xNSwxOS41MmMwLDAtMi4wOSwzMS40MiwwLjcsNTQuMjljMC41NSw0LjQ4LDEuNyw4LjExLDMuMjIsMTEuMDloLTAuNTIKCQkJYy0xMy43LDU1LjA4LTU1LjMxLDg1LjItNTUuMzEsODUuMmg2MC43bC01MS45MiwxNDIuMDJsLTAuMDQtMC4wMUg1MTAuNjdjLTU2LjgsMC04NS4yLDg1LjItODUuMiw4NS4ySDYwMS45CgkJCWM1Ni44LDAsMTExLjY5LDUuMzMsMTQ0LjE4LTg1LjJsNDAuNzctMTEzLjZDODEwLjI1LDI5My4zMyw3NzYuNDYsMjQ5Ljk4LDcyNC4xNSwyNDUuMzZ6Ii8+CgkJPHBhdGggY2xhc3M9InN0NTYiIGQ9Ik01Ni4yNSw0ODkuMjVIMTguNDdjLTguMjUsMC0xNC45NCw2LjY5LTE0Ljk0LDE0Ljk0YzAsOC4yNSw2LjY5LDE0Ljk0LDE0Ljk0LDE0Ljk0aDM3Ljc4CgkJCWM4LjI1LDAsMTQuOTQtNi42OSwxNC45NC0xNC45NEM3MS4xOSw0OTUuOTQsNjQuNSw0ODkuMjUsNTYuMjUsNDg5LjI1eiIvPgoJCTxwYXRoIGNsYXNzPSJzdDU2IiBkPSJNMTcxLjM4LDM5OS42MWgxMjAuNWM4LjI1LDAsMTQuOTQtNi42OSwxNC45NC0xNC45NGMwLTguMjUtNi42OS0xNC45NC0xNC45NC0xNC45NEgxMDIuMTQKCQkJYy04LjI1LDAtMTQuOTQsNi42OS0xNC45NCwxNC45NGMwLDguMjUsNi42OSwxNC45NCwxNC45NCwxNC45NEgxNzEuMzh6Ii8+CgkJPHBhdGggY2xhc3M9InN0NTYiIGQ9Ik0xODAuODQsMzM5Ljg1aDE2Mi44NWM4LjI1LDAsMTQuOTQtNi42OSwxNC45NC0xNC45NGMwLTguMjUtNi42OS0xNC45NC0xNC45NC0xNC45NEgxODAuODQKCQkJYy04LjI1LDAtMTQuOTQsNi42OS0xNC45NCwxNC45NEMxNjUuOSwzMzMuMTcsMTcyLjU5LDMzOS44NSwxODAuODQsMzM5Ljg1eiIvPgoJPC9nPgo8L2c+Cjwvc3ZnPgo=">
+        <img alt="Ultra Ethernet Consortium" width="96" height="54" src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4NCjwhRE9DVFlQRSBzdmcgUFVCTElDICItLy9XM0MvL0RURCBTVkcgMS4xLy9FTiIgImh0dHA6Ly93d3cudzMub3JnL0dyYXBoaWNzL1NWRy8xLjEvRFREL3N2ZzExLmR0ZCI+DQo8IS0tIENyZWF0b3I6IENvcmVsRFJBVyAtLT4NCjxzdmcgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIiB4bWw6c3BhY2U9InByZXNlcnZlIiB3aWR0aD0iMS41NDYzNmluIiBoZWlnaHQ9IjAuOTg3NDA5aW4iIHZlcnNpb249IjEuMSIgc3R5bGU9InNoYXBlLXJlbmRlcmluZzpnZW9tZXRyaWNQcmVjaXNpb247IHRleHQtcmVuZGVyaW5nOmdlb21ldHJpY1ByZWNpc2lvbjsgaW1hZ2UtcmVuZGVyaW5nOm9wdGltaXplUXVhbGl0eTsgZmlsbC1ydWxlOmV2ZW5vZGQ7IGNsaXAtcnVsZTpldmVub2RkIg0Kdmlld0JveD0iMCAwIDU0NzguMTUgMzQ5OCINCiB4bWxuczp4bGluaz0iaHR0cDovL3d3dy53My5vcmcvMTk5OS94bGluayINCiB4bWxuczp4b2RtPSJodHRwOi8vd3d3LmNvcmVsLmNvbS9jb3JlbGRyYXcvb2RtLzIwMDMiPg0KIDxkZWZzPg0KICA8c3R5bGUgdHlwZT0idGV4dC9jc3MiPg0KICAgPCFbQ0RBVEFbDQogICAgLmZpbDEge2ZpbGw6IzMwMzAzMDtmaWxsLXJ1bGU6bm9uemVyb30NCiAgICAuZmlsMCB7ZmlsbDp1cmwoI2lkMCl9DQogICBdXT4NCiAgPC9zdHlsZT4NCiAgPGxpbmVhckdyYWRpZW50IGlkPSJpZDAiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIiB4MT0iNjAzLjU1IiB5MT0iMzU1MC45NiIgeDI9IjY4Mi41NyIgeTI9IjE2MC44NSI+DQogICA8c3RvcCBvZmZzZXQ9IjAiIHN0eWxlPSJzdG9wLW9wYWNpdHk6MTsgc3RvcC1jb2xvcjojNkY1MThFIi8+DQogICA8c3RvcCBvZmZzZXQ9IjEiIHN0eWxlPSJzdG9wLW9wYWNpdHk6MTsgc3RvcC1jb2xvcjojMkRBOUE2Ii8+DQogIDwvbGluZWFyR3JhZGllbnQ+DQogPC9kZWZzPg0KIDxnIGlkPSJMYXllcl94MDAyMF8xIj4NCiAgPG1ldGFkYXRhIGlkPSJDb3JlbENvcnBJRF8wQ29yZWwtTGF5ZXIiLz4NCiAgPGcgaWQ9Il8yOTgzMDQ1MzIzNzYwIj4NCiAgIDxwYXRoIGNsYXNzPSJmaWwwIiBkPSJNNDY2NS41MyAyMjA0LjQ0bDAgLTc2Ni4wNyAtMTU5OS43OSAxLjg3Yy0yNDUuMzksNDczLjkzIC00NzkuODYsOTQ1LjUzIC03MTEuMDYsMTQyNi43MiAtMTQuMDQsMjcgLTEzLjYxLDI2Ljc1IDAsNTAuMjQgMTUzLjI0LDI2NC42MSA0OTkuNjIsNTE2LjA2IDk1Ny43NSw1ODAuNzhsMTM1My43NSAwIDAgLTc2Ni4wOCAtMTM5MC4xNCAwYy0yMDYuNSwtMTguMDMgLTM2OC4yMSwtMTk3LjI3IC00NTkuMjEsLTUwNi4xMmwxODQ4LjcgLTIxLjM3IDAuMDEgMC4wM3ptLTMwMDkuMTkgLTMyNi4zNGw3NjAuOCAtMTQ3Ny44MyAtMSAtMjM5LjQzIC03NjIuNjIgMCAyLjggMTcxNy4yNCAwLjAzIDAuMDF6bTE1NzEuNDEgLTk1MS4xNmwxNDM1LjUgMCAwIC03NjYuMDggLTEzNzUuNDUgMGMtMzY1LjU2LDAgLTczNy42LDI2NS43OSAtODkxLjEzLDU2OC43MWwtNzI3LjAzIDE0ODAuNzNjLTEwNi43NywxOTguMTYgLTE2Ny4wNiw1MjYuNDggLTQ4NS43MSw1MzQuNyAtMjU0LjY5LDYuNTcgLTQxOC41MywtMTkxLjM3IC00MTcuOCwtNDMwLjkxbDYuNDYgLTIxNTMuMjIgLTc3MS41NSAwIC0xIDIxNTMuMjJjLTAuMjksNjUxLjEzIDUzMi43NiwxMTgzLjkzIDExODMuOTMsMTE4My45MyA4MDEuMTksMCAxMDMwLjE3LC02ODQuNzggMTM1MC4wOCwtMTI5MC40IDExNy41MSwtMjIyLjQ3IDI1Ny44MiwtNTEyLjI0IDM2Ny43OCwtNzQ2Ljg2IDEwNy4zMSwtMjI4LjkgMTczLjk5LC0zODEuMTEgMzI1Ljk4LC01MzMuNzZsLTAuMDMgLTAuMDR6Ii8+DQogIDwvZz4NCiAgPHBhdGggY2xhc3M9ImZpbDEiIGQ9Ik00OTk4LjMxIDMwNi40MWwwIC0yODEuMyA2My43MyAwIDAgMjgxLjMgLTYzLjczIDB6bS05Mi4wOCAtMjUwLjczbDAgLTU1LjY4IDI0Ny44OCAwIDAgNTUuNjggLTI0Ny44OCAwem00MjMuNTggMTUwLjgzbDY0LjM3IC0yMDYuNSA4My45OCAwIDAgMzA2LjQxIC01Ny44NSAwIDAgLTIzNy45MyAyLjMyIDEzLjUxIC02NC43IDE5MC4yNCAtNTYuMjkgMCAtNjQuNTkgLTE4Ni4wNyAyLjI5IC0xNy42OSAwIDIzNy45MyAtNTcuODUgMCAwIC0zMDYuNDEgODMuODkgMCA2NC40NSAyMDYuNXoiLz4NCiA8L2c+DQo8L3N2Zz4NCg==">
+      </div>
+      <h1>Three ways to run Ultra Ethernet Transport with VPP</h1>
+      <p class="subtitle">Start with two endpoints on one Linux host. Forward UET packets with VPP, expose a UET device to a virtual machine, or run the transport itself on VPP workers.</p>
+      <p class="byline">By Jérôme Tollet · Updated 8 December 2026</p>
+    </div>
+  </header>
+  <nav class="contents" aria-label="On this page">
+    <ul>
+      <li><a href="#architectures">Architecture overview</a></li>
+      <li><a href="#prepare-linux">Linux setup</a></li>
+      <li><a href="#steering">A. Steering</a></li>
+      <li><a href="#vfio">B. VFIO</a></li>
+      <li><a href="#native-termination">C. Native termination</a></li>
+    </ul>
+  </nav>
+  <main>
+    <article aria-label="Three ways to run Ultra Ethernet Transport with VPP">
+<p>In the first lab, we used FD.io VPP to follow Ultra Ethernet Transport (UET) packets, introduce network faults, and check how the transport recovered. Here we change where the transport runs. We start with the same packet-steering arrangement, put a virtual PCI device in front of it, then move the transport into VPP. Each exercise uses two local endpoints and a software link between them. <a href="https://medium.com/ai-infrastructure/using-vpp-to-explore-and-troubleshoot-ultra-ethernet-054e25344fed">Using VPP to Explore and Troubleshoot Ultra Ethernet</a></p>
+<section class="article-section">
+<h2 id="architectures">Where does the transport run?</h2>
+<p>The component that terminates UET keeps the state needed to send, acknowledge and retry packets, and reports completed operations. VPP forwards packets in the first two designs. In the third, its workers also run the transport. That changes what crosses shared memory and what you can inspect from the VPP CLI. <a href="https://jtollet.github.io/uet-vpp-lab/slides/uet-vpp-integration/">Architecture slides from the Ultra Ethernet Transport &amp; Software call</a></p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Architecture comparison">
+<table>
+<thead>
+<tr>
+<th>Lab</th>
+<th>Application interface</th>
+<th>Where UET terminates</th>
+<th>What crosses the VPP boundary</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A · Packet steering</td>
+<td>Reference <code>uet_*</code> API</td>
+<td>Host application process</td>
+<td>Packet descriptors and mapped VPP packet buffers</td>
+</tr>
+<tr>
+<td>B · Virtual device</td>
+<td>Verbs inside a QEMU guest</td>
+<td>Host <code>uet_dev_vpp</code> process</td>
+<td>Packet descriptors and mapped VPP packet buffers</td>
+</tr>
+<tr>
+<td>C · Native termination</td>
+<td>libfabric on the host</td>
+<td>VPP workers</td>
+<td>Application submissions, completions and shared buffers</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>All three labs connect the VPP peers with <code>memif</code>, a virtual Ethernet link. On each peer, SSVM is a separate local interface. A and B use it to exchange packets with the process that runs UET. C uses it to exchange application operations and completions with the libfabric provider.</p>
+<p>The labs use fixed, tested source revisions. The VFIO runner pins <a href="https://github.com/ultraethernet/uet-ref-prov/pull/169">PR #169</a> at <code>8180ed5</code>. The native runner uses preview v0.1.0, based on <code>6b39300</code> plus a companion transport patch. As of 8 December, #169 and the native building blocks <a href="https://github.com/ultraethernet/uet-ref-prov/pull/177">#177</a>, <a href="https://github.com/ultraethernet/uet-ref-prov/pull/175">#175</a> and <a href="https://github.com/ultraethernet/uet-ref-prov/pull/182">#182</a> are ready for review but are not yet merged. The native preview results below describe its pinned snapshot, not the current PR heads.</p>
+<ul class="journey-key" aria-label="Packet journey legend">
+  <li><span class="key-swatch" aria-hidden="true"></span>Process boundary</li>
+  <li><span class="key-swatch key-interface" aria-hidden="true"></span>Interface or virtual link</li>
+  <li><span class="key-swatch key-terminal" aria-hidden="true"></span>UET termination</li>
+</ul>
+</section>
+<section class="article-section">
+<h2 id="prepare-linux">Prepare one Linux host</h2>
+<p>Use an Ubuntu x86-64 host or VM with sudo, internet access and four available logical CPUs. Each lab uses two local endpoints and stops them after the test. The repository runner installs build dependencies, checks downloaded archives and builds pinned public sources. Clone it once, then run the command for the architecture you want to try. <a href="https://github.com/jtollet/uet-vpp-lab/tree/main/architecture-labs">Lab scripts and prerequisites</a></p>
+<pre class="commands" tabindex="0"><code class="language-bash">sudo apt-get update &amp;&amp; sudo apt-get install -y git
+git clone https://github.com/jtollet/uet-vpp-lab.git
+cd uet-vpp-lab
+</code></pre>
+<p>The runner pauses before the interactive traffic test and again before it stops the lab. At either pause, type <code>a</code> or <code>b</code> to open that peer’s VPP CLI. Type <code>quit</code> at the VPP prompt to return to the lab. Press Enter at the first pause to send traffic and at the second to clean up.</p>
+</section>
+<section class="article-section">
+<h2 id="steering">A. Let VPP steer the packets</h2>
+<figure class="journey" aria-labelledby="steering-caption">
+  <div class="journey-layout">
+    <div class="journey-sender">
+      <h3 class="journey-label">Sender A</h3>
+      <ol class="journey-steps" role="list">
+        <li class="journey-step journey-process">
+          <h4>Application process</h4>
+          <div class="journey-component">Demo calls the <code>uet_*</code> API</div>
+          <div class="journey-component journey-terminal"><strong>Reference libuet</strong><small>Builds UET packets</small></div>
+          <div class="journey-component">VPP NIC shim</div>
+        </li>
+        <li class="journey-step journey-interface"><strong>SSVM</strong><small>Packet descriptors and shared VPP buffers</small></li>
+        <li class="journey-step journey-process"><strong>VPP A</strong><small>Steering plugin routes the packets</small></li>
+      </ol>
+    </div>
+    <div class="journey-wire journey-interface"><strong>memif</strong><small>Ethernet frames carrying UET</small></div>
+    <div class="journey-receiver">
+      <h3 class="journey-label">Receiver B</h3>
+      <ol class="journey-steps" role="list">
+        <li class="journey-step journey-process"><strong>VPP B</strong><small>Steering plugin delivers the packets</small></li>
+        <li class="journey-step journey-interface"><strong>SSVM</strong><small>Packet descriptors and shared VPP buffers</small></li>
+        <li class="journey-step journey-process">
+          <h4>Application process</h4>
+          <div class="journey-components">
+            <div class="journey-component">VPP NIC shim</div>
+            <div class="journey-component journey-terminal"><strong>Reference libuet</strong><small>Processes incoming UET</small></div>
+            <div class="journey-component">Demo receives data</div>
+          </div>
+        </li>
+      </ol>
+    </div>
+  </div>
+  <figcaption id="steering-caption">UET packet journey for SSVM steering. The application processes run the transport. VPP routes each packet between the shared buffers and the virtual Ethernet link.</figcaption>
+</figure>
+<p>Start here to see UET packets in VPP with the fewest moving parts. The demo calls the reference UET API. Each demo process progresses its own transport. The VPP plugin passes packets between the application-facing SSVM channels and the network, where you can trace them and introduce loss. The steering plugin and NIC shim are merged in the public UEC reference repository. The kit also supplies trace instrumentation and a peer setup change for the demo. <a href="https://github.com/ultraethernet/uet-ref-prov/pull/155">Steering plugin PR #155</a> · <a href="https://github.com/ultraethernet/uet-ref-prov/pull/157">NIC shim PR #157</a></p>
+<p>Run the steering lab from the repository. It uses kit v1.0.3, which pins VPP 26.10 and the public UEC reference implementation at <code>5b4e049</code>. Each run checks 1,000 exchanges of 4 KiB messages in each of the demo’s two buffer modes. The first run uses the baseline link, and the second configures 1% packet loss. <a href="https://github.com/jtollet/uet-vpp-lab/releases/tag/v1.0.3">Steering kit and lab evidence</a></p>
+<pre class="commands" tabindex="0"><code class="language-bash">bash architecture-labs/run.sh steering --inspect
+</code></pre>
+<p>Before the test, run <code>show memif</code> in either VPP to verify the virtual link. The runner arms its own traces for both cases. After the test, open VPP A and run <code>show uet</code>, <code>show errors</code> and <code>show trace max 16</code> to inspect the loss run.</p>
+<p>In the baseline, the report showed <code>&quot;outcome&quot;: &quot;completed&quot;</code> and both applications exited successfully. The packet counts exceed the message count because the transport segments messages and sends protocol traffic. The runner captured these counters from <code>show uet</code> on VPP A.</p>
+<pre class="output" tabindex="0"><code class="language-text">tx-packets 10003
+rx-delivered 10003
+rx-releases 10003
+rx-outstanding 0
+</code></pre>
+<p>In the loss run, <code>a-show-errors.txt</code> recorded 99 drops under <code>Network loss simulation drop packet</code>. The applications logged retransmissions and the payload checks passed. In the report directory printed by the runner, compare <code>report.json</code> with the <code>UET RX</code> and <code>UET TX</code> records in <code>a-show-trace.txt</code>. Those records show how VPP handled the packets.</p>
+</section>
+<section class="article-section">
+<h2 id="vfio">B. Give each VM a virtual UET device</h2>
+<figure class="journey" aria-labelledby="vfio-caption">
+  <div class="journey-layout">
+    <div class="journey-sender">
+      <h3 class="journey-label">Sender A</h3>
+      <ol class="journey-steps" role="list">
+        <li class="journey-step journey-process">
+          <h4>QEMU process</h4>
+          <div class="journey-component"><strong>Guest VM</strong><small>Verbs app and <code>uet_ref</code> guest driver</small></div>
+          <div class="journey-component journey-interface"><strong>Virtual PCIe device</strong></div>
+        </li>
+        <li class="journey-step journey-interface"><strong>vfio-user</strong><small>Unix socket and mapped guest RAM</small></li>
+        <li class="journey-step journey-process">
+          <h4>Host <code>uet_dev_vpp</code> process</h4>
+          <div class="journey-component journey-terminal"><strong>Reference libuet</strong><small>Builds UET packets from guest work</small></div>
+          <div class="journey-component">VPP NIC shim</div>
+        </li>
+        <li class="journey-step journey-interface"><strong>SSVM</strong><small>Packet descriptors and shared VPP buffers</small></li>
+        <li class="journey-step journey-process"><strong>VPP A</strong><small>Steering plugin routes the packets</small></li>
+      </ol>
+    </div>
+    <div class="journey-wire journey-interface"><strong>memif</strong><small>Ethernet frames carrying UET</small></div>
+    <div class="journey-receiver">
+      <h3 class="journey-label">Receiver B</h3>
+      <ol class="journey-steps" role="list">
+        <li class="journey-step journey-process"><strong>VPP B</strong><small>Steering plugin delivers the packets</small></li>
+        <li class="journey-step journey-interface"><strong>SSVM</strong><small>Packet descriptors and shared VPP buffers</small></li>
+        <li class="journey-step journey-process">
+          <h4>Host <code>uet_dev_vpp</code> process</h4>
+          <div class="journey-components">
+            <div class="journey-component">VPP NIC shim</div>
+            <div class="journey-component journey-terminal"><strong>Reference libuet</strong><small>Processes UET and completes guest work</small></div>
+          </div>
+        </li>
+        <li class="journey-step journey-interface"><strong>vfio-user</strong><small>Unix socket and mapped guest RAM</small></li>
+        <li class="journey-step journey-process">
+          <h4>QEMU process</h4>
+          <div class="journey-components">
+            <div class="journey-component journey-interface"><strong>Virtual PCIe device</strong></div>
+            <div class="journey-component"><strong>Guest VM</strong><small><code>uet_ref</code> guest driver and Verbs app</small></div>
+          </div>
+        </li>
+      </ol>
+    </div>
+  </div>
+  <p class="journey-control"><strong>Linux control path</strong> Guest IP traffic follows a separate Linux path between the two VMs.</p>
+  <figcaption id="vfio-caption">UET packet journey for the virtual device. The guest submits Verbs operations through virtual PCIe. The host device model turns those operations into UET packets and uses SSVM to exchange the packets with VPP.</figcaption>
+</figure>
+<p>Use this design to test a guest application and the virtual device interface. QEMU presents a PCI function to the guest. The guest's <code>uet_ref</code> kernel module and Verbs provider drive it. The host device model serves QEMU over a Unix socket using vfio-user, maps guest memory, and runs the reference transport in a progress thread. A VPP NIC shim exchanges packets with VPP over SSVM. The virtual device model and VPP have separate buffer pools, so this path includes packet copies.</p>
+<p>Peer pings check the separate Linux control path. Verbs transfers also exercise the virtual device, UET and VPP. The VPP-backed Verbs library is merged upstream. The lab pins the VFIO packet backend at <code>8180ed5</code>; <a href="https://github.com/ultraethernet/uet-ref-prov/pull/169">PR #169</a> is ready for review. <a href="https://github.com/ultraethernet/uet-ref-prov/pull/162">Verbs library PR #162</a></p>
+<p>Use Ubuntu 26.04 with <code>/dev/kvm</code> and QEMU exposing <code>vfio-user-pci</code>. If the host is a VM, enable nested KVM. Allow 16 GiB of RAM for the host and two 4 GiB guests. The runner builds a kernel for the guests, provisions two copy-on-write disks, then restarts the guests with their UET devices. The <a href="https://github.com/ultraethernet/uet-ref-prov/pull/169">PR #169 validation record</a> describes current-head tests and their limits.</p>
+<pre class="commands" tabindex="0"><code class="language-bash">bash architecture-labs/run.sh vfio --inspect
+</code></pre>
+<p>On VPP B, run <code>trace add memif-input 16</code> at the first pause, then return to the runner and send the traffic. At the second pause, use <code>show trace max 16</code> on B to follow packets from memif into the UET steering plugin. Use <code>show uet</code> to compare delivered and released RX buffers.</p>
+<p>The runner checks Linux control traffic, then verifies the data for SEND/RECV and remote memory reads and writes. It runs 100 iterations per case. With both guests freshly provisioned, the memif link returned these results.</p>
+<pre class="output" tabindex="0"><code class="language-text">send-recv-64   server=0 client=0
+send-recv-4096 server=0 client=0
+rma-64         server=0 client=0
+rma-4096       server=0 client=0
+</code></pre>
+<p>On the current pinned commit, VPP A delivered and released 6,292 RX packets, with zero RX ring-full errors and zero outstanding buffers. This run used KVM and freshly provisioned guests. In the earlier software-only QEMU check, both guests detected their UET devices and passed peer pings, then Verbs queue-pair creation failed. The full exercise uses KVM.</p>
+</section>
+<section class="article-section">
+<h2 id="native-termination">C. Terminate UET on VPP workers</h2>
+<figure class="journey" aria-labelledby="native-caption">
+  <div class="journey-layout">
+    <div class="journey-sender">
+      <h3 class="journey-label">Sender A</h3>
+      <ol class="journey-steps" role="list">
+        <li class="journey-step journey-process"><strong>Application process</strong><small>libfabric provider submits a send</small></li>
+        <li class="journey-step journey-interface"><strong>SSVM per worker</strong><small>Work requests, completions and shared buffers</small></li>
+        <li class="journey-step journey-process">
+          <h4>VPP A process</h4>
+          <div class="journey-component journey-terminal"><strong>Reference libuet on the VPP worker</strong><small>Builds UET packets</small></div>
+          <div class="journey-component">VPP graph and <code>memif</code> output</div>
+        </li>
+      </ol>
+    </div>
+    <div class="journey-wire journey-interface"><strong>memif</strong><small>Ethernet frames carrying UET</small></div>
+    <div class="journey-receiver">
+      <h3 class="journey-label">Receiver B</h3>
+      <ol class="journey-steps" role="list">
+        <li class="journey-step journey-process">
+          <h4>VPP B process</h4>
+          <div class="journey-components">
+            <div class="journey-component"><code>memif</code> input and VPP graph</div>
+            <div class="journey-component journey-terminal"><strong>Reference libuet on the VPP worker</strong><small>Processes incoming UET</small></div>
+          </div>
+        </li>
+        <li class="journey-step journey-interface"><strong>SSVM per worker</strong><small>Work requests, completions and shared buffers</small></li>
+        <li class="journey-step journey-process"><strong>Application process</strong><small>libfabric provider reports the receive</small></li>
+      </ol>
+    </div>
+  </div>
+  <figcaption id="native-caption">UET packet journey for native termination. Application operations and completions cross SSVM. Each transport context stays on its owner VPP worker.</figcaption>
+</figure>
+<p>The goal is to use the UEC reference implementation as VPP’s UET transport engine. The proposed changes to libuet focus on buffer loans for zero copy, worker-owned contexts that can run without shared locks in the packet path, and targeted performance optimizations. Keeping the protocol logic in the reference implementation makes it easier to bring frequent UET changes into VPP as they land upstream. The circular bitmap for advancing the PDS window has already landed in the reference implementation. <a href="https://github.com/ultraethernet/uet-ref-prov/pull/179">PDS bitmap PR #179</a> · <a href="https://github.com/ultraethernet/uet-ref-prov/pull/177">execution contexts PR #177</a> · <a href="https://github.com/ultraethernet/uet-ref-prov/pull/175">RX loan PR #175</a> · <a href="https://github.com/ultraethernet/uet-ref-prov/pull/182">TX loan PR #182</a></p>
+<h3>One endpoint across multiple workers</h3>
+<p>Each VPP process loads libuet once and opens one UET endpoint. The lab assigns that endpoint’s transport contexts round-robin to the VPP workers at setup. With two workers, flows 1 and 2 go to workers 1 and 2 respectively, and flow 3 goes back to worker 1. Each worker polls its own SSVM submission ring, advances its UET contexts and posts completions to the same channel’s completion ring. The lab runs one libfabric client per worker. The rings publish descriptors using atomic indices, and one worker updates each context’s transport state during packet processing.</p>
+<p>On receive, the preview uses the peer’s IPv4 address and the sender’s PDC ID to select a context for a new Packet Delivery Context (PDC). For an established PDC, the destination PDC ID identifies the local context. When <code>memif</code> delivers a packet to a different worker, VPP hands off the buffer index to the owner. That owner processes the packet and maintains the delivery state for the life of the PDC.</p>
+<h3>Where zero copy applies</h3>
+<ul>
+<li><strong>Transmit.</strong> The two-worker test uses the preview provider’s <code>uet-vpp-tx-loan-v1</code> extension. The client fills a vector of buffers from a VPP pool mapped into its address space and submits it with <code>fi_tsendv</code>. On the loan path, libuet writes headers into reserved space ahead of each payload and sends from the same VPP buffer. The application gets a slot back after consuming its send completion. The provider can supply replacement storage if the previous buffer is still in use.</li>
+<li><strong>Receive.</strong> VPP lends libuet the incoming VPP packet buffer with a release callback. This avoids cloning the whole frame when it enters the transport. The number of outstanding loans is bounded. When VPP cannot lend a buffer, libuet copies the frame on ingress. For application delivery, the transport copies the payload into the posted receive buffer in shared memory. The application can read that buffer after the receive completion.</li>
+</ul>
+<p>The runner downloads the native preview, which pins VPP 26.10, libfabric 1.20.1 and UEC revision <code>6b39300</code>. It packages a companion transport patch, the VPP plugin and a libfabric provider. Some preview APIs, including the context RX loan and payload-aware TX loan, are not yet covered by the ready-for-review UEC PRs. The runner configures the preview to use the same <code>memif</code> link as A and B. The test needs SSE4.2 and PCLMULQDQ exposed to Linux. <a href="https://github.com/jtollet/uet-vpp-lab/releases/tag/native-preview-v0.1.0">Native preview v0.1.0</a> · <a href="https://gerrit.fd.io/r/c/vpp/+/48566">VPP plugin Gerrit WIP change #48566</a></p>
+<pre class="commands" tabindex="0"><code class="language-bash">bash architecture-labs/run.sh native --inspect
+</code></pre>
+<p>At the first pause, open VPP B and run <code>show threads</code> and <code>trace add memif-input 16</code>. After traffic, use <code>show trace max 16</code> to follow ingress packets. Run <code>test uet native contexts stats</code> for flow ownership, handoffs and <code>TX-app-loan</code>. Use <code>test uet native fabric worker 1 stats</code> for that worker’s submission and completion totals. Repeat with worker 2 in the two-worker test.</p>
+<p>The runner verifies 96 tagged messages of 4 KiB in each direction with one worker per VPP. With six available logical CPUs, it also runs the two-worker case with TX loans and verifies 192 messages per direction. In that case, the CLI pauses are in the two-worker run. Check <code>summary.json</code> and the saved CLI transcripts in the result directory. The runner captures <code>RX-borrowed</code>, <code>RX-released</code> and <code>RX-copy-fallbacks</code> when it closes the contexts.</p>
+<pre class="output" tabindex="0"><code class="language-text">worker 1 submitted 192 completed 192
+worker 2 submitted 192 completed 192
+flow 1 owner 1 submitted 32
+flow 2 owner 2 submitted 32
+worker 1 TX-app-loan 384 TX-loan-busy 0
+worker 1 RX-borrowed 489 RX-released 489 RX-copy-fallbacks 0
+</code></pre>
+<p>In this run, worker 1 on VPP A completed 96 sends and 96 receives. It also handed 489 ingress packets to worker 2, with zero handoff drops. The 384 TX loans count packet buffers. Each 4 KiB send used four loaned payload fragments and produced one SEND completion. All 489 borrowed RX packet buffers were released.</p>
+</section>
+<section class="article-section">
+<h2 id="choose-a-lab">Choose the boundary you want to test</h2>
+<p>Use A to observe the reference transport under changes to the network. Use B to exercise the guest Verbs and PCI interfaces. Use C to experiment with application submissions and transport progression on VPP workers. The virtual links make it possible to test payloads, completions and counters on a single host. For throughput experiments on physical ports, the call slides give the hardware and traffic setup. <a href="https://jtollet.github.io/uet-vpp-lab/slides/uet-vpp-integration/">VPP / UET integration status</a></p>
+<p>Thanks to Eric Davis for reviewing and merging changes to the UEC reference implementation and for the virtual device work that made the VFIO path possible.</p>
+</section>
+    </article>
+  </main>
+</body>
+</html>

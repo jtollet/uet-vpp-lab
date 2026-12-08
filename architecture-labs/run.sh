@@ -152,7 +152,7 @@ run_vfio() {
     local vpp_rev=795347cb5ee1c13ba4a8e6ce5fa1f0e783682e5a
     mkdir -p "$deps" "$root/images" "$root/runtime" "$root/logs"
     fetch_at https://github.com/jtollet/uet-ref-prov.git \
-        ff40d7bdd5696fc0cb533d8d14b31018e48a56a9 "$root/src"
+        8180ed58547ec74aeb1cf7b8afdbad906d1f0ded "$root/src"
     fetch_at https://github.com/insanum/linux-rdma.git \
         ce72dd2ad1fef115c7b15bdc6fd4734a5c845f7e "$deps/linux"
     fetch_at https://github.com/insanum/rdma-core.git \

@@ -2,6 +2,8 @@
 
 These labs use paired endpoints on one Ubuntu x86-64 host. The launchers build public sources, verify application data over a memif link between the VPP peers and stop the endpoints after each run. See the [architecture slides](https://jtollet.github.io/uet-vpp-lab/slides/uet-vpp-integration/).
 
+The [hands-on article](../docs/three-ways-to-run-uet-with-vpp.md) explains the packet journey and CLI checks for all three architectures. An [HTML version](../docs/three-ways-to-run-uet-with-vpp.html) and [PDF](../docs/three-ways-to-run-uet-with-vpp.pdf) are also available.
+
 ## Run a lab
 
 Install Git and clone the repository on an Ubuntu host where you have sudo.
@@ -44,8 +46,12 @@ With six or more available CPUs, the native CLI pauses are in the two-worker run
 ## Sources
 
 - Steering uses the [observability kit v1.0.3](https://github.com/jtollet/uet-vpp-lab/releases/tag/v1.0.3).
-- VFIO uses [reference integration PR #169](https://github.com/ultraethernet/uet-ref-prov/pull/169) at the revisions in the [validation guide](https://github.com/jtollet/uet-ref-prov/blob/ff40d7bdd5696fc0cb533d8d14b31018e48a56a9/vpp-plugin/VFIO_VALIDATION.md).
-- Native termination uses the [public preview v0.1.0](https://github.com/jtollet/uet-vpp-lab/releases/tag/native-preview-v0.1.0), which contains the UET transport patch, VPP plugin and libfabric provider. The lab launcher builds the VPP memif plugin and uses it to connect the peers.
+- VFIO pins [PR #169 at `8180ed5`](https://github.com/jtollet/uet-ref-prov/tree/8180ed58547ec74aeb1cf7b8afdbad906d1f0ded), including the stacked changes #170 and #181. The [PR description](https://github.com/ultraethernet/uet-ref-prov/pull/169) records validation on this head.
+- Native termination uses the [public preview v0.1.0](https://github.com/jtollet/uet-vpp-lab/releases/tag/native-preview-v0.1.0), which contains the UET transport patch, VPP plugin and libfabric provider. The lab launcher builds the VPP memif plugin and uses it to connect the peers. This is a fixed, tested snapshot based on UET commit `6b39300`; it does not build the current heads of [#177](https://github.com/ultraethernet/uet-ref-prov/pull/177) or [#182](https://github.com/ultraethernet/uet-ref-prov/pull/182).
+
+As of 8 December 2026, #169, #177 and #182 are ready for review but have not been merged into the UEC reference implementation. The release and commit pins above keep each exercise reproducible while those reviews continue.
+
+The VFIO runner was repeated on 8 December with #169 at `8180ed5`, two newly provisioned KVM guests and VPP memif forwarding. All four 100-iteration SEND/RECV and RMA cases passed at 64 and 4096 bytes. VPP A reported 6,292 delivered and 6,292 released RX buffers, zero RX ring-full errors and zero outstanding buffers. The runner stopped the VMs and removed its namespaces. Dependencies and the Ubuntu cloud image were reused from a previously downloaded cache; this run does not claim a fresh minimal-host install.
 
 ## Inspect a result
 

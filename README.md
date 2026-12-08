@@ -20,7 +20,7 @@ The five experiments cover:
 - Reordered original requests without nsim packet loss.
 - A congested return queue, followed by ingress policing of competing UDP traffic.
 
-The [architecture labs](architecture-labs/) also cover QEMU vfio-user and native UET termination in VPP.
+The [architecture labs](architecture-labs/) also cover QEMU vfio-user and native UET termination in VPP. Read [Three ways to run Ultra Ethernet Transport with VPP](docs/three-ways-to-run-uet-with-vpp.md) or download its [PDF](docs/three-ways-to-run-uet-with-vpp.pdf).
 
 ## Run the lab
 
