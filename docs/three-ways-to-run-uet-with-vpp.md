@@ -42,7 +42,7 @@ The runner pauses before the interactive traffic test and again before it stops 
         [process: VPP A] ---- memif ---- [process: VPP B]
 ```
 
-Start here to see UET packets in VPP with the fewest moving parts. The demo calls the reference UET API. Each demo process progresses its own transport. The VPP plugin passes packets between the application-facing SSVM channels and the network, where you can trace them and introduce loss. The steering plugin and NIC shim are merged in the public UEC reference repository. The kit also supplies trace instrumentation and a peer setup change for the demo. [Steering plugin PR #155](https://github.com/ultraethernet/uet-ref-prov/pull/155) · [NIC shim PR #157](https://github.com/ultraethernet/uet-ref-prov/pull/157)
+Start here to see UET packets in VPP with the fewest moving parts. The demo calls the reference UET API. Each demo process progresses its own transport. The VPP plugin passes packets between the application-facing SSVM channels and the network, where you can trace them and introduce loss. The steering plugin and NIC shim are merged in the public UEC reference repository. The kit also supplies trace instrumentation and a peer setup change for the demo.
 
 Run the steering lab from the repository. It uses kit v1.0.3, which pins VPP 26.10 and the public UEC reference implementation at `5b4e049`. Each run checks 1,000 exchanges of 4 KiB messages in each of the demo’s two buffer modes. The first run uses the baseline link, and the second configures 1% packet loss. [Steering kit and lab evidence](https://github.com/jtollet/uet-vpp-lab/releases/tag/v1.0.3)
 
