@@ -4,8 +4,6 @@
 
 By Jérôme Tollet
 
-Updated 8 December 2026
-
 In the first lab, we used FD.io VPP to follow Ultra Ethernet Transport (UET) packets, introduce network faults, and check how the transport recovered. Here we change where the transport runs. We start with the same packet-steering arrangement, put a virtual PCI device in front of it, then move the transport into VPP. Each exercise uses two local endpoints and a software link between them. [Using VPP to Explore and Troubleshoot Ultra Ethernet](https://medium.com/ai-infrastructure/using-vpp-to-explore-and-troubleshoot-ultra-ethernet-054e25344fed)
 
 ## Where does the transport run?
