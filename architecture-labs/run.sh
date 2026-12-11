@@ -99,17 +99,18 @@ run_steering() {
 run_native() {
     if [[ $install_deps == 1 ]]; then
         sudo apt-get install -y clang cmake ninja-build python3-ply autoconf automake \
-            libtool pkg-config libnuma-dev libssl-dev libsubunit-dev iproute2 patch
+            libtool pkg-config libnuma-dev libssl-dev libsubunit-dev iproute2
     fi
     local flags
     flags=$(grep -m1 '^flags' /proc/cpuinfo)
     [[ " $flags " == *" sse4_2 "* && " $flags " == *" pclmulqdq "* ]] ||
         die "The native preview requires SSE4.2 and PCLMULQDQ."
-    release_assets native-preview-v0.1.0 uet-vpp-native-preview-0.1.0.tar.gz
-    tar -xf uet-vpp-native-preview-0.1.0.tar.gz
-    local kit="$root/kit/uet-vpp-native-preview-0.1.0"
-    local build="$root/build"
-    patch --batch --silent -d "$kit" -p0 < "$script_dir/native-lab.patch"
+    local version=0.1.1
+    local kit_name="uet-vpp-native-preview-$version"
+    release_assets "native-preview-v$version" "$kit_name.tar.gz"
+    tar -xf "$kit_name.tar.gz"
+    local kit="$root/kit/$kit_name"
+    local build="$root/build-$version"
     JOBS="$jobs" bash "$kit/build.sh" "$build"
     local smoke="$kit/smoke.py"
     local workers=(--workers 1)
@@ -152,7 +153,7 @@ run_vfio() {
     local vpp_rev=795347cb5ee1c13ba4a8e6ce5fa1f0e783682e5a
     mkdir -p "$deps" "$root/images" "$root/runtime" "$root/logs"
     fetch_at https://github.com/jtollet/uet-ref-prov.git \
-        8180ed58547ec74aeb1cf7b8afdbad906d1f0ded "$root/src"
+        95817ed1086d364ee4dc30cf4ffa5083ac32b249 "$root/src"
     fetch_at https://github.com/insanum/linux-rdma.git \
         ce72dd2ad1fef115c7b15bdc6fd4734a5c845f7e "$deps/linux"
     fetch_at https://github.com/insanum/rdma-core.git \

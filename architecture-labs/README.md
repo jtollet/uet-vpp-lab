@@ -46,12 +46,12 @@ With six or more available CPUs, the native CLI pauses are in the two-worker run
 ## Sources
 
 - Steering uses the [observability kit v1.0.3](https://github.com/jtollet/uet-vpp-lab/releases/tag/v1.0.3).
-- VFIO pins [PR #169 at `8180ed5`](https://github.com/jtollet/uet-ref-prov/tree/8180ed58547ec74aeb1cf7b8afdbad906d1f0ded), including the stacked changes #170 and #181. The [PR description](https://github.com/ultraethernet/uet-ref-prov/pull/169) records validation on this head.
-- Native termination uses the [public preview v0.1.0](https://github.com/jtollet/uet-vpp-lab/releases/tag/native-preview-v0.1.0), which contains the UET transport patch, VPP plugin and libfabric provider. The lab launcher builds the VPP memif plugin and uses it to connect the peers. This is a fixed, tested snapshot based on UET commit `6b39300`; it does not build the current heads of [#177](https://github.com/ultraethernet/uet-ref-prov/pull/177) or [#182](https://github.com/ultraethernet/uet-ref-prov/pull/182).
+- VFIO pins [PR #169 at `95817ed`](https://github.com/jtollet/uet-ref-prov/tree/95817ed1086d364ee4dc30cf4ffa5083ac32b249). This revision is based on upstream `main` with the ring-consumer and receive-rearm fixes. See the [IPv4 and IPv6 CI results](https://github.com/ultraethernet/uet-ref-prov/actions/runs/48723052889).
+- Native termination uses [public preview v0.1.1](https://github.com/jtollet/uet-vpp-lab/releases/tag/native-preview-v0.1.1). It pins [UEC `30a62a23`](https://github.com/ultraethernet/uet-ref-prov/tree/30a62a23f3190f7a17f56fb03f089c08d4e2bcfb) and includes the companion transport patch, VPP plugin, libfabric provider and memif smoke tests.
 
-As of 8 December 2026, #169, #177 and #182 are ready for review but have not been merged into the UEC reference implementation. The release and commit pins above keep each exercise reproducible while those reviews continue.
+The VFIO packet backend, native execution contexts and host-buffer APIs are in review. Each exercise uses fixed revisions so readers can repeat the tests while those reviews continue.
 
-The VFIO runner was repeated on 8 December with #169 at `8180ed5`, two newly provisioned KVM guests and VPP memif forwarding. All four 100-iteration SEND/RECV and RMA cases passed at 64 and 4096 bytes. VPP A reported 6,292 delivered and 6,292 released RX buffers, zero RX ring-full errors and zero outstanding buffers. The runner stopped the VMs and removed its namespaces. Dependencies and the Ubuntu cloud image were reused from a previously downloaded cache; this run does not claim a fresh minimal-host install.
+The VFIO runner was repeated on 11 December 2026 from a clean checkout of `95817ed`, with two newly provisioned KVM guests and VPP memif forwarding. All four 100-iteration SEND/RECV and RMA cases passed at 64 and 4096 bytes. VPP A reported 2,900 delivered and 2,900 released RX buffers, zero RX ring-full errors and zero outstanding buffers. The runner stopped the VMs and removed its namespaces. The build reused existing dependency checkouts and the cached Ubuntu cloud image.
 
 ## Inspect a result
 

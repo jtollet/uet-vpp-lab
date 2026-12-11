@@ -74,7 +74,7 @@ In the loss run, `a-show-errors.txt` recorded 99 drops under `Network loss simul
 
 Use this design to test a guest application and the virtual device interface. QEMU presents a PCI function to the guest. The guest's `uet_ref` kernel module and Verbs provider drive it. The host device model serves QEMU over a Unix socket using vfio-user, maps guest memory, and runs the reference transport in a progress thread. A VPP NIC shim exchanges packets with VPP over SSVM. The virtual device model and VPP have separate buffer pools, so this path includes packet copies.
 
-Peer pings check the separate Linux control path. Verbs transfers also exercise the virtual device, UET and VPP. The VPP-backed Verbs library is available upstream. The [VFIO packet backend (#169)](https://github.com/ultraethernet/uet-ref-prov/pull/169) is ready for review and has not been merged. The lab pins it at `8180ed5`; that tested source also contains the still-open [provider ring-consumer fix (#170)](https://github.com/ultraethernet/uet-ref-prov/pull/170) and [UUD test receive-rearm fix (#181)](https://github.com/ultraethernet/uet-ref-prov/pull/181).
+Peer pings check the separate Linux control path. Verbs transfers also exercise the virtual device, UET and VPP. The VPP-backed Verbs library and the ring-consumer and receive-rearm fixes are upstream. The [VFIO packet backend (#169)](https://github.com/ultraethernet/uet-ref-prov/pull/169) remains in review. The lab pins the rebased commit at `95817ed`.
 
 Use Ubuntu 26.04 with `/dev/kvm` and QEMU exposing `vfio-user-pci`. If the host is a VM, enable nested KVM. Allow 16 GiB of RAM for the host and two 4 GiB guests. The runner builds a kernel for the guests, provisions two copy-on-write disks, then restarts the guests with their UET devices. The [PR #169 validation record](https://github.com/ultraethernet/uet-ref-prov/pull/169) describes current-head tests and their limits.
 
@@ -93,7 +93,7 @@ rma-64         server=0 client=0
 rma-4096       server=0 client=0
 ```
 
-On the current pinned commit, VPP A delivered and released 6,292 RX packets, with zero RX ring-full errors and zero outstanding buffers. This run used KVM and freshly provisioned guests. In the earlier software-only QEMU check, both guests detected their UET devices and passed peer pings, then Verbs queue-pair creation failed. The full exercise uses KVM.
+In this run, VPP A delivered and released 2,900 RX packets, with zero RX ring-full errors and zero outstanding buffers. This run used KVM and freshly provisioned guests. In the earlier software-only QEMU check, both guests detected their UET devices and passed peer pings, then Verbs queue-pair creation failed. The full exercise uses KVM.
 
 ## C. Terminate UET on VPP workers
 
@@ -104,7 +104,7 @@ On the current pinned commit, VPP A delivered and released 6,292 RX packets, wit
               +---------------- memif ---------------+
 ```
 
-The goal is to use the UEC reference implementation as VPP’s UET transport engine. The proposed changes to libuet focus on buffer loans for zero copy, worker-owned contexts that can run without shared locks in the packet path, and targeted performance optimizations. Keeping the protocol logic in the reference implementation makes it easier to bring frequent UET changes into VPP as they land upstream.
+The goal is to use the UEC reference implementation as VPP’s UET transport engine. The reference library now includes faster CRC32C, a circular packet-delivery bitmap and an API that progresses an endpoint and drains both completion queues. The preview uses that upstream baseline with a companion patch for buffer loans and worker-owned contexts. Keeping the protocol logic in the reference implementation makes it easier to follow changes to UET.
 
 ### One endpoint across multiple workers
 
@@ -117,7 +117,7 @@ On receive, the preview uses the peer’s IPv4 address and the sender’s PDC ID
 - **Transmit.** The two-worker test uses the preview provider’s `uet-vpp-tx-loan-v1` extension. The client fills a vector of buffers from a VPP pool mapped into its address space and submits it with `fi_tsendv`. On the loan path, libuet writes headers into reserved space ahead of each payload and sends from the same VPP buffer. The application gets a slot back after consuming its send completion. The provider can supply replacement storage if the previous buffer is still in use. The [host-buffer TX proposal (#182)](https://github.com/ultraethernet/uet-ref-prov/pull/182) is open for review; the preview's payload-aware TX loan goes beyond that PR.
 - **Receive.** VPP lends libuet the incoming VPP packet buffer with a release callback. This avoids cloning the whole frame when it enters the transport. The number of outstanding loans is bounded. When VPP cannot lend a buffer, libuet copies the frame on ingress. For application delivery, the transport copies the payload into the posted receive buffer in shared memory. The application can read that buffer after the receive completion. The [borrowed RX buffer proposal (#175)](https://github.com/ultraethernet/uet-ref-prov/pull/175) is open for review; the preview also has a context-specific RX loan API.
 
-The runner downloads the [native preview v0.1.0](https://github.com/jtollet/uet-vpp-lab/releases/tag/native-preview-v0.1.0), which pins VPP 26.10, libfabric 1.20.1 and UEC revision `6b39300`. It packages a companion transport patch, the VPP plugin and a libfabric provider. The preview-only APIs identified above must be aligned with the UEC PRs before the [VPP plugin change #48566](https://gerrit.fd.io/r/c/vpp/+/48566) can leave WIP. The [native libfabric provider](https://github.com/jtollet/uet-vpp-lab/pull/2) is also a public draft. The runner configures the preview to use the same `memif` link as A and B. The test needs SSE4.2 and PCLMULQDQ exposed to Linux.
+The runner downloads the [native preview v0.1.1](https://github.com/jtollet/uet-vpp-lab/releases/tag/native-preview-v0.1.1), which pins VPP 26.10, libfabric 1.20.1 and UEC revision `30a62a23`. It packages a companion transport patch, the VPP plugin and a libfabric provider. The preview-only APIs identified above must be aligned with the UEC PRs before the [VPP plugin change #48566](https://gerrit.fd.io/r/c/vpp/+/48566) can leave WIP. The [native libfabric provider](https://github.com/jtollet/uet-vpp-lab/pull/2) is also a public draft. The preview uses the same memif link as A and B. The test needs SSE4.2 and PCLMULQDQ exposed to Linux.
 
 ```bash
 bash architecture-labs/run.sh native --inspect
